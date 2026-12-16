@@ -566,15 +566,17 @@
   "Reread when a source file changes, so a script saved in the IDE is the one that runs next."
   [{:keys [source tenant] :as srv}]
   (doto (Thread. (fn []
-                   (loop [seen (fingerprint source)]
-                     (Thread/sleep 1000)
-                     (let [now (fingerprint source)]
-                       (when (not= now seen)
-                         (try (reread! srv)
-                              (catch Throwable e
-                                ;; a half saved file: what ran before keeps running
-                                (log/line (:services @tenant) "error" "reread:" (ex-message e)))))
-                       (recur now)))))
+                   (try
+                     (loop [seen (fingerprint source)]
+                       (Thread/sleep 1000)
+                       (let [now (fingerprint source)]
+                         (when (not= now seen)
+                           (try (reread! srv)
+                                (catch Throwable e
+                                  ;; a half saved file: what ran before keeps running
+                                  (log/line (:services @tenant) "error" "reread:" (ex-message e)))))
+                         (recur now)))
+                     (catch InterruptedException _))))
     (.setDaemon true)
     (.start)))
 
@@ -703,7 +705,7 @@
     (when debug @script/engine)
     (reset! running s)
     (watch! s)
-    (println "page     " (str (get-in s [:opts :public-url]) "/sling/ui"))
+    (println (str "page      http://localhost:" (:port s) "/sling/ui"))
     (when debug (println (str "debugger  127.0.0.1:" debug)))
     (println (str "repl      127.0.0.1:" (serve-repl!)))
     @(promise)))
