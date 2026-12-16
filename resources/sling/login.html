@@ -194,8 +194,12 @@ async function step([status, b]) {
 async function signedIn(tokenId) {
   if (q.get('goto')) {
     const [, checked] = await post(am + 'users?_action=validateGoto', { goto: q.get('goto') });
-    location.href = checked.successURL || q.get('goto');
-    return;
+    const to = checked.successURL || q.get('goto');
+    // the goto comes from the link: one that is itself a script would run as this page
+    if (!['javascript:', 'data:', 'vbscript:'].includes(new URL(to, location.href).protocol)) {
+      location.href = to;
+      return;
+    }
   }
   const [, info] = await post(am + 'sessions?_action=getSessionInfo', { tokenId });
   const logout = el('button', { type: 'button', textContent: 'Log out', onclick: async () => {
@@ -212,7 +216,11 @@ if (back) {
   url = am + 'authenticate' + location.search;   // what the other side sent along reaches the journey
   state = JSON.parse(back);
 }
-// a step run again from the debug page: show what it asks and carry on from there
-if (location.hash.startsWith('#resume=')) render(JSON.parse(decodeURIComponent(location.hash.slice(8))));
-else authenticate(back ? state : undefined);
+// A step run again from the debug page: show what it asks and carry on from there. It comes through
+// storage only this origin can write, never in the link, which any site could make up.
+const resume = location.hash === '#resume' && localStorage.getItem('sling.resume');
+if (resume) {
+  localStorage.removeItem('sling.resume');
+  render(JSON.parse(resume));
+} else authenticate(back ? state : undefined);
 </script>

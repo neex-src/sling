@@ -16,7 +16,8 @@
             [sling.overrides :as overrides]
             [sling.store :as store]
             [sling.web :as web])
-  (:import (java.io File)))
+  (:import (java.io File)
+           (java.nio.file Path)))
 
 (defn path? [p]
   (boolean (re-matches #"/sling/(ui|api/.*)" p)))
@@ -122,14 +123,17 @@
   [{:keys [source]} q]
   (let [q (str/lower-case (str q))
         root (io/file (or (:fr-config source) (:frodo source) (:dir source)))
-        inside (fn [^File f] (let [p (str (.relativize (.toPath root) (.toPath f)))] (if (str/starts-with? p "..") (str f) p)))]
+        absolute (fn ^Path [^File f] (.normalize (.toAbsolutePath (.toPath f))))
+        inside (fn [^File f]
+                 (let [r (absolute root) p (absolute f)]
+                   (str (if (.startsWith p r) (.relativize r p) p))))]
     (when-not (str/blank? q)
-      (take 300
-            (for [^File f (concat (file-seq root) (map io/file (keep source [:services :overrides])))
-                  :when (and (.isFile f) (< (.length f) 2000000) (not (str/includes? (str f) "/.git/")))
-                  [n line] (map-indexed vector (str/split-lines (slurp f)))
-                  :when (str/includes? (str/lower-case line) q)]
-              {:file (inside f) :line (inc n) :text (let [s (str/trim line)] (subs s 0 (min 300 (count s))))})))))
+      (vec (take 300
+                 (for [^File f (concat (file-seq root) (map io/file (keep source [:services :overrides])))
+                       :when (and (.isFile f) (< (.length f) 2000000) (not (str/includes? (str f) "/.git/")))
+                       [n line] (map-indexed vector (str/split-lines (slurp f)))
+                       :when (str/includes? (str/lower-case line) q)]
+                   {:file (inside f) :line (inc n) :text (let [s (str/trim line)] (subs s 0 (min 300 (count s))))}))))))
 
 ;; ---- saved sign-ins ------------------------------------------------------------------------
 

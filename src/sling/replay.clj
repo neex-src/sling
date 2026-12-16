@@ -50,10 +50,13 @@
       (not= status (:status got)) (str "expected " status ", got " (:status got)))))
 
 (defn -main [& args]
-  (let [{:keys [port] :as o} (server/cli-opts args)
+  (let [{:keys [port public-url] :as o} (server/options args)
         overrides (or (:overrides o) "local/overrides.edn")
         tests (sort (filter #(str/ends-with? (str %) ".edn") (.listFiles (ui/tests-dir overrides))))
-        srv (server/start! (assoc o :port (Integer/parseInt (or port "0")) :overrides overrides))
+        ;; on a free port, so it runs beside `bb serve`; it goes by the address serve would, so a
+        ;; script's call to the tenant still reaches it
+        srv (server/start! (assoc o :port 0 :overrides overrides
+                                  :public-url (or public-url (str "http://127.0.0.1:" (or port 8080)))))
         failed (count (for [f tests
                             :let [t (edn/read-string (slurp f))
                                   why (try (verdict (:expect t) (run-test srv t))

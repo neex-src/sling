@@ -161,3 +161,16 @@
   (is (= [{:realm "alpha" :names ["Login"]}] (filter #(= "alpha" (:realm %)) (ask "journeys"))))
   (let [{:keys [entry nodes]} (ask "journey?realm=alpha&name=Login")]
     (is (some #(= entry (:id %)) nodes))))
+
+(deftest a-search-with-the-folder-given-as-an-absolute-path
+  (let [s (server/start! {:port 0 :fr-config (.getAbsolutePath (io/file *folder*))
+                          :services "test/fixtures/fr-config-services.edn"})]
+    (try
+      (is (some #(str/ends-with? (:file %) "fr-config-services.edn")
+                (:body (ui/handle s {:method "GET" :path "/sling/api/search" :local? true
+                                     :query {"q" ["HRDB"]} :headers {"host" ["localhost"]}}))))
+      (finally (server/stop! s)))))
+
+(deftest the-command-line-is-read-alike-by-serve-and-replay
+  (is (= {:port 9 :modules #{:oauth :am} :token-format :opaque :services "s.edn"}
+         (server/options ["9" "--modules" "oauth,am" "--token-format" "opaque" "--services" "s.edn"]))))

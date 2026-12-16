@@ -175,8 +175,9 @@ async function retry(step, how, out) {
   const r = await res.json();
   if (r.callbacks) {
     const realm = how.realm ? "?realm=/" + encodeURIComponent(how.realm) : "";
-    out.replaceChildren("it asks for more: ", h("a", { target: "_blank",
-      href: "/am/XUI/" + realm + "#resume=" + encodeURIComponent(JSON.stringify(r)) }, "answer it in the sign-in page"));
+    localStorage.setItem("sling.resume", JSON.stringify(r));
+    out.replaceChildren("it asks for more: ", h("a", { target: "_blank", href: "/am/XUI/" + realm + "#resume" },
+                                                "answer it in the sign-in page"));
   } else out.replaceChildren(r.tokenId ? "signed in" : (r.message || "failed"));
 }
 

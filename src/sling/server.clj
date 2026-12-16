@@ -731,7 +731,7 @@
   (.stop ^HttpServer server 0)
   (.shutdown ^ExecutorService executor))
 
-(defn cli-opts
+(defn- cli-opts
   "--port 8080 --bind 127.0.0.1 --dir tenant --frodo <export> --fr-config <folder> --services <edn> --modules oauth,idm --realm alpha,bravo
   --token-format jwt|opaque --public-url <url> --cookie-name <name> --cors-origins <o1,o2> --write true
   --debug <port, 0 = no debugger> --overrides <edn>; bare args are port then dir."
@@ -741,6 +741,18 @@
       (empty? as) (cond-> o (first bare) (assoc :port (first bare)) (second bare) (assoc :dir (second bare)))
       (str/starts-with? a "--") (recur more (assoc o (keyword (subs a 2)) b) bare)
       :else (recur (rest as) o (conj bare a)))))
+
+(defn options
+  "The command line as `start!` takes it."
+  [args]
+  (let [{:keys [port modules token-format cors-origins write debug] :as o} (cli-opts args)]
+    (cond-> o
+      port (assoc :port (Integer/parseInt port))
+      debug (assoc :debug (Integer/parseInt debug))
+      cors-origins (assoc :cors-origins (str/split cors-origins #","))
+      write (assoc :write (= "true" write))
+      modules (assoc :modules (set (map keyword (str/split modules #","))))
+      token-format (assoc :token-format (keyword token-format)))))
 
 (defn- free? [port]
   (try (with-open [s (ServerSocket.)]
@@ -762,17 +774,12 @@
     port))
 
 (defn -main [& args]
-  (let [{:keys [port modules token-format cors-origins write debug] :as o} (cli-opts args)
-        debug (Integer/parseInt (or debug "9229"))
+  (let [{:keys [port debug] :or {port 8080 debug 9229} :as o} (options args)
         debug (cond (zero? debug) nil
                     (free? debug) (reset! script/debug-port debug)
                     :else (println "debugger: port" debug "is busy, no breakpoints in this run (--debug <port>)"))
-        s (start! (cond-> (assoc o :port (Integer/parseInt (or port "8080")) :log println
-                                 :overrides (or (:overrides o) "local/overrides.edn") :debug debug)
-                    cors-origins (assoc :cors-origins (str/split cors-origins #","))
-                    write (assoc :write (= "true" write))
-                    modules (assoc :modules (set (map keyword (str/split modules #","))))
-                    token-format (assoc :token-format (keyword token-format))))]
+        s (start! (assoc o :port port :log println
+                         :overrides (or (:overrides o) "local/overrides.edn") :debug debug))]
     (println "sling fake tenant on" (get-in s [:opts :public-url])
              (cond (:frodo o) (str "frodo export " (:frodo o))
                    (:fr-config o) (str "fr-config " (:fr-config o))
