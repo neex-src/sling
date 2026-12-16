@@ -235,6 +235,12 @@
       (need (= id cred-id) "credential ids differ")
       {:credentialId id :publicKey (cose->jwk (first (cbor a (+ 55 n)))) :signCount (sign-count a)})))
 
+(defn- outcome-id
+  "The id the node's exported file lists under `_outcomes` for the outcome shown as `label`;
+  `guess` when it lists none."
+  [config label guess]
+  (or (some #(when (= label (:displayName %)) (:id %)) (:_outcomes config)) guess))
+
 (defn- full?
   "Whether one passkey more would pass the node's limit (0 or none: no limit)."
   [user {:keys [maxSavedDevices]}]
@@ -258,8 +264,7 @@
                                           :deviceName (or device-name "Passkey") :uuid (str (random-uuid)))]
                         (cond
                           later? {:outcome "success" :transient {"webauthnDeviceData" device}}
-                          ;; the export id of this outcome is in no public source
-                          (full? u config) {:outcome "exceedDeviceLimit"}
+                          (full? u config) {:outcome (outcome-id config "Exceed Device Limit" "exceedDeviceLimit")}
                           :else (do (store-passkey! ctx u device) {:outcome "success"}))))))))
 
 (defmethod engine/run-node "WebAuthnDeviceStorageNode" [{:keys [session config] :as ctx}]
@@ -267,7 +272,7 @@
         device (get-in session [:transient "webauthnDeviceData"])]
     (cond
       (not (and u device)) {:outcome "failure"}
-      (full? u config) {:outcome "exceedDeviceLimit"}
+      (full? u config) {:outcome (outcome-id config "Exceed Device Limit" "exceedDeviceLimit")}
       :else (do (store-passkey! ctx u device) {:outcome "success"}))))
 
 (defn- authentication-request [config session user c]
@@ -311,8 +316,7 @@
                               "bad signature")
                         (let [n (sign-count a)]
                           (if (and (:detectSignCountMismatch config) (pos? n) (<= n (:signCount device 0)))
-                            ;; this id too is in no public source
-                            {:outcome "signCountMismatch"}
+                            {:outcome (outcome-id config "Sign Count Mismatch" "signCountMismatch")}
                             (do (keep! ctx u :webauthnDeviceProfiles
                                        (mapv #(if (= cred-id (:credentialId %)) (assoc % :signCount n) %)
                                              (kept u :webauthnDeviceProfiles)))

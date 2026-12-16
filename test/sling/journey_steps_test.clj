@@ -226,6 +226,10 @@
       (testing "no more passkeys than the node allows"
         (is (= "exceedDeviceLimit" (:outcome (step t "WebAuthnRegistrationNode" {:maxSavedDevices 1}
                                                    :shared (merge ana (:shared register)) :answers [registered])))))
+      (testing "the node's own list of outcomes names them"
+        (is (= "OVER" (:outcome (step t "WebAuthnRegistrationNode"
+                                      {:maxSavedDevices 1 :_outcomes [{:id "OVER" :displayName "Exceed Device Limit"}]}
+                                      :shared (merge ana (:shared register)) :answers [registered])))))
       (testing "kept in state for the storage node"
         (let [r (step t "WebAuthnRegistrationNode" {:postponeDeviceProfileStorage true}
                       :shared (merge ana (:shared register)) :answers [registered])]
