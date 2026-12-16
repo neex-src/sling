@@ -1,0 +1,23 @@
+{
+  "_id": "shop-app",
+  "advancedOAuth2ClientConfig": {
+    "grantTypes": [
+      "client_credentials",
+      "password",
+      "authorization_code"
+    ]
+  },
+  "coreOAuth2ClientConfig": {
+    "clientType": "Confidential",
+    "defaultScopes": [
+      "openid"
+    ],
+    "redirectionUris": [
+      "&{esv.app.url}/shop"
+    ],
+    "scopes": [
+      "openid"
+    ],
+    "userpassword": "${CLIENT_SECRET_SHOP}"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "_id": "esv-hrdb-sync",
+  "description": "",
+  "expressionType": "string",
+  "valueBase64": "${ESV_HRDB_SYNC}"
+}

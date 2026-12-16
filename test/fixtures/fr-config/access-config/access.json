@@ -1,0 +1,10 @@
+{
+  "_id": "access",
+  "configs": [
+    {
+      "methods": "read",
+      "pattern": "endpoint/profile/*",
+      "roles": "internal/role/openidm-authorized"
+    }
+  ]
+}

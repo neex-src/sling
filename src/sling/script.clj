@@ -116,11 +116,14 @@
               :existingSession (or (:existing-session input) {})
               :request (merge {:headers {} :parameters {} :cookies {}} (:request input))})]
      (with-open [ctx (-> (Context/newBuilder (into-array String ["js"])) (.engine @engine) (.build))]
+       (let [env* (volatile! nil)
+             result #(json/parse-string (.asString (.invokeMember ^Value @env* "result" (object-array 0))) true)]
        (try
          (let [factory (.eval ctx (Source/create "js" ^String @prelude))
                env (.execute factory (object-array [host in]))
                globals (.getBindings ctx "js")
                bindings (.getMember env "bindings")]
+           (vreset! env* env)
            (doseq [k (.getMemberKeys bindings)]
              (.putMember globals k (.getMember bindings k)))
            (let [env (if legacy
@@ -130,7 +133,8 @@
                          l)
                        env)]
            (.eval ctx (Source/create "js" ^String source))
-           (let [r (json/parse-string (.asString (.invokeMember env "result" (object-array 0))) true)
+           (vreset! env* env)
+           (let [r (result)
                  a (:action r)]
              (-> r
                  (update :shared update-keys name)
@@ -138,5 +142,6 @@
                  (cond-> a (update-in [:action :sessionProps] update-keys name))
                  (assoc :outcome (:outcome a) :error nil)))))
          (catch Exception e
-           {:outcome nil :callbacks [] :shared {} :transient {} :logs []
-            :error (str "script error: " (ex-message e))}))))))
+           {:outcome nil :callbacks [] :shared {} :transient {}
+            :logs (if @env* (try (vec (:logs (result))) (catch Exception _ [])) [])
+            :error (str "script error: " (ex-message e))})))))))

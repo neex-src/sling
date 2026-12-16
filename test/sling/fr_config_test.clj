@@ -1,0 +1,144 @@
+(ns sling.fr-config-test
+  "A fr-config-manager folder with two realms, served on a real socket: what a team's repository
+  holds is what runs."
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [sling.engine :as engine]
+            [sling.idm :as idm]
+            [sling.server :as server]
+            [sling.web :as web])
+  (:import (java.net URI)
+           (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
+           (java.util Base64)))
+
+(def folder "test/fixtures/fr-config")
+(def services "test/fixtures/fr-config-services.edn")
+(def ^:dynamic *srv* nil)
+(def ^:dynamic *log* nil)
+
+(defn- start [& {:as opts}]
+  (server/start! (merge {:port 0 :fr-config folder :services services} opts)))
+
+(use-fixtures :each
+  (fn [t]
+    (let [log (atom [])
+          s (start :log #(swap! log conj %))]
+      ;; the ESV a tenant has for its own address; the port is known only now
+      (swap! (:tenant s) assoc-in [:services :esv "esv.tenant.url"] (get-in s [:opts :public-url]))
+      (try (binding [*srv* s *log* log] (t)) (finally (server/stop! s))))))
+
+(def ^:private http (HttpClient/newHttpClient))
+
+(defn- call [method path & {:keys [headers form body]}]
+  (let [b (cond-> (HttpRequest/newBuilder (URI. (str (get-in *srv* [:opts :public-url]) path)))
+            form (.header "Content-Type" "application/x-www-form-urlencoded"))
+        b (reduce (fn [b [k v]] (.header b k v)) b headers)
+        out (cond form (web/query-string form) body (json/generate-string body))
+        r (.send http
+                 (.build (.method b method (if out (HttpRequest$BodyPublishers/ofString out) (HttpRequest$BodyPublishers/noBody))))
+                 (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode r)
+     :cookie (.orElse (.firstValue (.headers r) "set-cookie") nil)
+     :location (.orElse (.firstValue (.headers r) "location") nil)
+     :body (try (json/parse-string (.body r) true) (catch Exception _ (.body r)))}))
+
+(defn- login [realm & values]
+  (let [path (str "/am/json/realms/root/realms/" realm "/authenticate")
+        headers {"X-Sling-Debug" "true"}]
+    (loop [r (call "POST" path :headers headers) n 0]
+      (if-let [cbs (and (< n 5) (get-in r [:body :callbacks]))]
+        (recur (call "POST" path :headers headers
+                     :body {:authId (get-in r [:body :authId]) :callbacks (engine/answer cbs values)})
+               (inc n))
+        r))))
+
+(defn- basic [id secret]
+  {"Authorization" (str "Basic " (.encodeToString (Base64/getEncoder) (.getBytes (str id ":" secret))))})
+
+(defn- token [realm id secret]
+  (call "POST" (str "/am/oauth2/realms/root/realms/" realm "/access_token")
+        :headers (basic id secret) :form {:grant_type "client_credentials"}))
+
+(def bearer {"Authorization" "Bearer local-dev"})
+
+(deftest a-journey-reaches-the-tenant-and-the-world-outside
+  (let [r (login "alpha" "ana" "ana-pw")]
+    (is (= 200 (:status r)) (pr-str (:body r)))
+    (is (= {:mail "ana@example.test" :inside "ana@example.test" :own "ana"}
+           (get-in r [:body :_sling :sessionProperties]))))
+  (testing "and says what it did"
+    (let [log (str/join "\n" @*log*)]
+      (is (str/includes? log "journey alpha Login \"Checks\" -> true"))
+      (is (str/includes? log "script  checks info checks for ana: risk 12"))
+      (is (str/includes? log "script  endpoint/profile info profile of ana"))
+      (is (re-find #"out     GET https://risk\.example\.test/score\S* -> 200 fake" log))
+      (is (not (str/includes? log "k-123")) "the key in the query string")
+      (is (re-find #"out     GET http://127\.0\.0\.1:\d+/openidm/endpoint/profile/ana -> 200 self" log))
+      (is (re-find #"request POST /am/json/realms/root/realms/alpha/authenticate 200 \d+ms" log))
+      (is (not (str/includes? log "ana-pw"))))))
+
+(deftest both-realms-each-with-its-own
+  (is (= 200 (:status (login "bravo" "bo" "bo-pw"))))
+  (is (= 401 (:status (login "bravo" "ana" "ana-pw"))) "ana is an alpha user")
+  (is (= 200 (:status (token "alpha" "orders-service" "orders-secret"))) "secret from .env")
+  (is (= 200 (:status (token "bravo" "shop-app" "shop-secret"))))
+  (is (= 401 (:status (token "bravo" "orders-service" "orders-secret"))) "an alpha client")
+  (is (= 404 (:status (call "POST" "/am/json/realms/root/realms/charlie/authenticate")))))
+
+(deftest one-realms-token-and-session-are-nothing-in-the-other
+  (let [t (get-in (call "POST" "/am/oauth2/realms/root/realms/alpha/access_token"
+                        :headers (basic "orders-service" "orders-secret")
+                        :form {:grant_type "password" :username "ana" :password "ana-pw" :scope "openid"})
+                  [:body :access_token])
+        userinfo #(:status (call "GET" (str "/am/oauth2/realms/root/realms/" % "/userinfo")
+                                 :headers {"Authorization" (str "Bearer " t)}))]
+    (is (= 200 (userinfo "alpha")))
+    (is (= 401 (userinfo "bravo"))))
+  (let [cookie (first (str/split (:cookie (login "alpha" "ana" "ana-pw")) #";"))
+        authorize (:location (call "GET" (str "/am/oauth2/realms/root/realms/bravo/authorize?"
+                                              (web/query-string {:client_id "shop-app" :response_type "code" :scope "openid"
+                                                                 :redirect_uri "http://app.example.test/shop"}))
+                                   :headers {"Cookie" cookie}))]
+    (is (str/includes? authorize "/am/XUI/?realm=/bravo") "asked to log in to bravo")))
+
+(deftest one-realm-when-asked
+  (let [s (start :realm "bravo")]
+    (try
+      (is (= ["bravo"] (keys (:realms @(:tenant s)))))
+      (is (= "bravo" (:realm s)))
+      (finally (server/stop! s))))
+  (is (thrown-with-msg? Exception #"no realm charlie" (start :realm "charlie"))))
+
+(deftest what-the-files-hold
+  (let [t @(:tenant *srv*)
+        config #(:body (call "GET" (str "/openidm/config/" %) :headers bearer))]
+    (is (= "Welcome to the shop.\n" (get-in t [:email-templates "welcome" :message :en])))
+    (is (= "internal/role/openidm-authorized" (get-in (config "access") [:configs 0 :roles])))
+    (is (= "Sign in" (get-in (config "uilocale/en") [:login :login :title])))
+    (is (= "http://app.example.test/callback"
+           (first (get-in t [:realms "alpha" :clients "orders-service" :coreOAuth2ClientConfig :redirectionUris]))))
+    (is (= {:skipped ["cors" "realms/*/services"] :missing ["ESV_TENANT_URL"]} (:load-notes t))))
+  (testing "a managed object's script file runs"
+    (call "PUT" "/openidm/managed/alpha_user/u1" :headers (assoc bearer "If-None-Match" "*")
+          :body {:userName "uma"})
+    (is (= "created here" (:description (idm/find-by (:idm *srv*) "alpha_user" :userName "uma"))))))
+
+(defn- hrdb-up? []
+  (try (with-open [_ (java.net.Socket. "127.0.0.1" 15432)] true) (catch Exception _ false)))
+
+(deftest mappings-write-through-the-connector-into-postgres
+  (if-not (hrdb-up?)
+    (println "SKIPPED mappings-write-through-the-connector-into-postgres: no HR database (bb hrdb:up)")
+    (let [sql (fn [q] (with-open [c (java.sql.DriverManager/getConnection "jdbc:postgresql://127.0.0.1:15432/hr" "hr" "hr")]
+                        (let [s (.createStatement c)]
+                          (if (.execute s q)
+                            (vec (for [row (resultset-seq (.getResultSet s))] (:full_name row)))
+                            (.getUpdateCount s)))))
+          clean! #(sql "DELETE FROM employees WHERE username <> 'greta'")]
+      (clean!)
+      (try
+        (call "POST" "/openidm/managed/alpha_user?_action=create" :headers bearer
+              :body {:userName "petra" :givenName "Petra" :sn "Vlad" :mail "petra@members.test" :accountStatus "active"})
+        (is (= ["Greta Nagy" "Petra Vlad"] (sql "SELECT full_name FROM employees ORDER BY id")))
+        (finally (clean!))))))

@@ -11,6 +11,7 @@
             [sling.jwt :as jwt]
             [sling.mfa :as mfa]
             [sling.server :as server]
+            [sling.store :as store]
             [sling.web :as web])
   (:import (java.security MessageDigest)
            (java.util Base64)
@@ -371,7 +372,7 @@
       (doseq [[how cfg] {"inline JWK set" {:jwkSet (json/generate-string (jwt/jwks k)) :publicKeyLocation "jwks"}
                          "jwks_uri on our own service" {:jwksUri (str "http://127.0.0.1:" (.getPort (.getAddress jwks-srv)) "/jwks")
                                                         :publicKeyLocation "jwks_uri"}}]
-        (swap! (:tenant *srv*) assoc-in [:clients "orders-batch"]
+        (swap! (:tenant *srv*) assoc-in [:realms "alpha" :clients "orders-batch"]
                {:coreOAuth2ClientConfig {:clientType "Confidential" :scopes ["orders:write"]}
                 :advancedOAuth2ClientConfig {:grantTypes ["client_credentials"] :tokenEndpointAuthMethod "private_key_jwt"}
                 :signEncOAuth2ClientConfig cfg})
@@ -386,7 +387,7 @@
         jwt (fn [claims] (jwt/sign k (merge {:iss "https://idp.example.test" :sub "ana" :aud aud :exp (+ (jwt/now) 60) :scope ["openid"]} claims)))
         grant (fn [a] (call "POST" (str oauth "/access_token") :headers (basic "orders-service" "orders-secret")
                             :form {:grant_type "urn:ietf:params:oauth:grant-type:jwt-bearer" :assertion a :scope "openid"}))]
-    (swap! (:tenant *srv*) assoc :trusted-issuers {"idp" {:issuer "https://idp.example.test" :jwkSet (json/generate-string (jwt/jwks k))
+    (swap! (:tenant *srv*) assoc-in [:realms "alpha" :trusted-issuers] {"idp" {:issuer "https://idp.example.test" :jwkSet (json/generate-string (jwt/jwks k))
                                                          :consentedScopesClaim "scope" :allowedSubjects []}})
     (swap! (:tenant *srv*) update-in [:services :clients "orders-service" :grantTypes]
            (constantly ["client_credentials" "password" "urn:ietf:params:oauth:grant-type:jwt-bearer"]))
@@ -505,13 +506,13 @@
         (finally (clean!))))))
 
 (deftest sms-otp
-  (let [t @(:tenant *srv*)
+  (let [t (store/in-realm @(:tenant *srv*) "alpha")
         tree (get-in t [:trees "EmailOtp"])
         sender (some (fn [[id n]] (when (= "OneTimePasswordSmtpSenderNode" (:nodeType n)) (name id))) (:nodes tree))]
     ;; the same journey with the SMS sender in the mail sender's place
-    (swap! (:tenant *srv*) assoc-in [:trees "SmsOtp"]
+    (swap! (:tenant *srv*) assoc-in [:realms "alpha" :trees "SmsOtp"]
            (assoc-in tree [:nodes (keyword sender) :nodeType] "OneTimePasswordSmsSenderNode"))
-    (swap! (:tenant *srv*) assoc-in [:nodes sender :smsContent] {:en "Code: {{OTP}}"})
+    (swap! (:tenant *srv*) assoc-in [:realms "alpha" :nodes sender :smsContent] {:en "Code: {{OTP}}"})
     (idm/patch! (:idm *srv*) "alpha_user" "3f9a2b1c-0000-4000-8000-000000000002"
                 [{:operation "replace" :field "/telephoneNumber" :value "+40700000001"}])
     (let [r (drive (svc "SmsOtp") (fn [cbs] (if (= 2 (count cbs)) ["dan" "Dan-pw-123"] [(:otp (last (outbox)))])))]

@@ -19,6 +19,7 @@
             [clojure.string :as str]
             [clojure.walk]
             [sling.engine :as engine]
+            [sling.frconfig :as frconfig]
             [sling.mfa]
             [sling.nodes]))
 
@@ -50,6 +51,14 @@
     (or (not (.exists (io/file root "realm")))
         (str/starts-with? p (str "realm/root-" realm "/"))
         (str/starts-with? p "global/"))))
+
+(defn realms
+  "The realms an export holds as folders; nil when it has none (a flat export serves any realm)."
+  [root]
+  (seq (sort (for [d (.listFiles (io/file root "realm"))
+                   :let [[_ r] (re-matches #"root-(.+)" (.getName d))]
+                   :when r]
+               r))))
 
 (defn- source-of
   "Script text from an export: a file:// reference, lines, or (in journey files) a JSON-encoded string."
@@ -258,9 +267,19 @@
     (println (count (filter :runs? rows)) "of" (count rows) "IDM scripts (endpoints, managed object scripts, mapping scripts) run here.")
     (println "mappings:" (str/join ", " (for [m (:mappings t)] (str (:name m) " (" (:source m) " -> " (:target m) ")"))))))
 
-(defn -main [root & [realm]]
-  (let [t (load-tenant root (or realm "alpha"))]
-    (print-coverage t)
-    (println)
-    (print-idm-coverage t))
+(defn -main
+  "Coverage of a Frodo export or a fr-config-manager folder, per realm."
+  [root & [realm]]
+  (let [fr? (frconfig/folder? root)
+        found (if realm [realm] (or (seq (if fr? (frconfig/realms root) (realms root))) ["alpha"]))
+        tenants (for [r found] ((if fr? frconfig/load-tenant load-tenant) root r))]
+    (doseq [t tenants]
+      (println (str "== realm " (:realm t)))
+      (print-coverage t)
+      (println))
+    (print-idm-coverage (first tenants))
+    (when-let [s (seq (distinct (mapcat (comp :skipped :load-notes) tenants)))]
+      (println "not read:" (str/join ", " s)))
+    (when-let [s (seq (distinct (mapcat (comp :missing :load-notes) tenants)))]
+      (println "no value for:" (str/join ", " s))))
   (shutdown-agents))

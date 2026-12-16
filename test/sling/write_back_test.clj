@@ -49,7 +49,7 @@
   (let [dir (copy-dir! "test/fixtures/frodo-export")
         before (snapshot dir)]
     (with-server dir
-      (doseq [[n _] (:trees @(:tenant *srv*))]
+      (doseq [[n _] (get-in @(:tenant *srv*) [:realms "alpha" :trees])]
         (let [tree (:body (call "GET" (str trees "/trees/" n)))]
           (doseq [[id node] (:nodes tree)
                   :let [cfg (:body (call "GET" (str trees "/nodes/" (:nodeType node) "/" (name id))))]]

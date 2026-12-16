@@ -11,6 +11,7 @@
   A node may suspend the journey ({:suspend {:id :message}}); resume-suspended picks it up again.
   Wire callbacks have the shape /json/authenticate sends (type, output[], input[] named IDTokenN)."
   (:require [sling.idm :as idm]
+            [sling.log :as log]
             [sling.script :as script]))
 
 (def success-id "70e691a5-1e33-4ac3-a356-e7b6d60d92e0")
@@ -95,6 +96,8 @@
                                   :request (:request session) :callbacks (or all-inputs [])}
                                  (:services tenant)
                                  {:legacy (= "1.0" (:evaluatorVersion meta))}))
+          _ (doseq [{:keys [level message]} (:logs r)]
+              (log/line (:services tenant) "script" (:name meta) level message))
           allowed (set (or (:outcomes config) ["true" "false"]))
           a (:action r)]
       (cond
@@ -113,6 +116,13 @@
 (defn- tree-of [t s] (get-in t [:trees (:journey s)]))
 
 (defn- fail [s reason] {:status :failure :reason reason :session s})
+
+(defn- step!
+  "Add one node's result to the trace, and say it."
+  [s t entry]
+  (log/line (:services t) "journey" (get-in t [:services :realm]) (:journey entry) (pr-str (:node entry))
+            "->" (or (:outcome entry) (str "ERROR " (:error entry))))
+  (update s :trace (fnil conj []) entry))
 
 (defn- goto-outcome
   "Follow `outcome` from the current node. Returns the session at the next node, or ::dead-end."
@@ -157,7 +167,7 @@
               (let [r (run-node {:type type :config cfg :tenant t :session s
                                   :inputs (vec (remove :output inputs)) :all-inputs inputs})]
                 (cond
-                  (:error r) (fail (update s :trace (fnil conj []) {:journey (:journey s) :node name :error (:error r)})
+                  (:error r) (fail (step! s t {:journey (:journey s) :node name :error (:error r)})
                                    (str name ": " (:error r)))
 
                   (:suspend r)
@@ -180,33 +190,40 @@
                                (update :props merge (:props r))
                                (cond-> (:message r) (assoc :error-message (:message r)))
                                (assoc :pending nil)
-                               (update :trace (fnil conj [])
-                                       (cond-> {:journey (:journey s) :node name :outcome (:outcome r)}
-                                         (seq (:logs r)) (assoc :logs (:logs r)))))
+                               (step! t (cond-> {:journey (:journey s) :node name :outcome (:outcome r)}
+                                          (seq (:logs r)) (assoc :logs (:logs r)))))
                         nxt (goto-outcome t s' (:outcome r))]
                     (if (= ::dead-end nxt)
                       (fail s' (str name ": no connection for outcome " (pr-str (:outcome r))))
                       (recur nxt nil (inc steps)))))))))))))
 
+(defn- ended
+  "Say how a journey ended; a result that still waits for the client passes through."
+  [t journey {:keys [status reason] :as res}]
+  (when (#{:success :failure} status)
+    (log/line (:services t) "journey" (get-in t [:services :realm]) journey (name status) reason))
+  res)
+
 (defn start
   "Begin `journey` for a request {:headers {name [v]} :parameters {name [v]} :cookies {name v}}."
   [t journey request]
   (let [tree (get-in t [:trees journey])]
-    (if (or (nil? tree) (false? (:enabled tree)))
-      (fail nil "Tree does not exist")
-      (advance t {:journey journey :node (:entryNodeId tree) :stack [] :shared {} :transient {} :props {}
-                  :request (merge {:headers {} :parameters {} :cookies {}} request) :trace []}
-               nil))))
+    (ended t journey
+           (if (or (nil? tree) (false? (:enabled tree)))
+             (fail nil "Tree does not exist")
+             (advance t {:journey journey :node (:entryNodeId tree) :stack [] :shared {} :transient {} :props {}
+                         :request (merge {:headers {} :parameters {} :cookies {}} request) :trace []}
+                      nil)))))
 
 (defn resume
   "Continue a session that is waiting for callbacks. `client` is the callbacks array the client posted back."
   [t session client]
-  (advance t session (answers (:pending session) client)))
+  (ended t (:journey session) (advance t session (answers (:pending session) client))))
 
 (defn resume-suspended
   "Continue a session a node suspended (Email Suspend): that node runs again and sees :resumed."
   [t session]
-  (advance t (assoc session :resumed true) nil))
+  (ended t (:journey session) (advance t (assoc session :resumed true) nil)))
 
 (defn answer
   "Test helper: fill the first input of each wire callback in order from `values`, in the client's JSON shape."

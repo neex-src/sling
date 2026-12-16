@@ -1,0 +1,37 @@
+{
+  "_id": "Login",
+  "enabled": true,
+  "entryNodeId": "a0000000-0000-4000-8000-000000000010",
+  "identityResource": "managed/alpha_user",
+  "nodes": {
+    "a0000000-0000-4000-8000-000000000010": {
+      "connections": {
+        "outcome": "a0000000-0000-4000-8000-000000000013"
+      },
+      "displayName": "Page",
+      "nodeType": "PageNode",
+      "x": 0,
+      "y": 0
+    },
+    "a0000000-0000-4000-8000-000000000013": {
+      "connections": {
+        "false": "e301438c-0bd0-429c-ab0c-66126501069a",
+        "true": "a0000000-0000-4000-8000-000000000014"
+      },
+      "displayName": "Check password",
+      "nodeType": "DataStoreDecisionNode",
+      "x": 0,
+      "y": 0
+    },
+    "a0000000-0000-4000-8000-000000000014": {
+      "connections": {
+        "false": "e301438c-0bd0-429c-ab0c-66126501069a",
+        "true": "70e691a5-1e33-4ac3-a356-e7b6d60d92e0"
+      },
+      "displayName": "Checks",
+      "nodeType": "ScriptedDecisionNode",
+      "x": 0,
+      "y": 0
+    }
+  }
+}

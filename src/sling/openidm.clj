@@ -17,6 +17,7 @@
             [clojure.string :as str]
             [sling.idm :as idm]
             [sling.idmscript :as idmscript]
+            [sling.log :as log]
             [sling.outside :as outside]
             [sling.web :as web])
   (:import (java.security MessageDigest)
@@ -45,6 +46,7 @@
 (defn- run-script [env ctx depth cfg what vars]
   (let [r (idmscript/run (script-of cfg what) (assoc vars :context ctx)
                          (fn [op args] (dispatch env ctx (inc depth) op args)))]
+    (doseq [{:keys [level message]} (:logs r)] (log/line (:services @(:tenant env)) "script" what level message))
     (when-let [e (:error r)] (fail (:code e) (str what ": " (:message e))))
     r))
 
@@ -472,7 +474,8 @@
         (= id "managed") (when (seq (:managed-schemas t)) {:_id "managed" :objects (vec (vals (:managed-schemas t)))})
         (= id "sync") (when (seq (:mappings t)) {:_id "sync" :mappings (:mappings t)})
         (str/starts-with? id "mapping/") (some-> (first (filter #(= (:name %) (subs id 8)) (:mappings t))) (assoc :_id id))
-        (= id "ui/themerealm") {:_id "ui/themerealm" :realm {(keyword (get-in t [:services :realm] "alpha")) []}})))
+        (= id "ui/themerealm") {:_id "ui/themerealm"
+                                 :realm (into {} (for [r (or (keys (:realms t)) ["alpha"])] [(keyword r) []]))})))
 
 (defn handle-config
   "/openidm/config[/<id>] over REST: what Frodo's idm export and import use."

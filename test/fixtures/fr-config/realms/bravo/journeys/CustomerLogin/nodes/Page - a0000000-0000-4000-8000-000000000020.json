@@ -1,0 +1,21 @@
+{
+  "_id": "a0000000-0000-4000-8000-000000000020",
+  "_type": {
+    "_id": "PageNode",
+    "name": "Page"
+  },
+  "nodes": [
+    {
+      "_id": "a0000000-0000-4000-8000-000000000021",
+      "displayName": "Username",
+      "nodeType": "UsernameCollectorNode",
+      "nodeVersion": "1.0"
+    },
+    {
+      "_id": "a0000000-0000-4000-8000-000000000022",
+      "displayName": "Password",
+      "nodeType": "PasswordCollectorNode",
+      "nodeVersion": "1.0"
+    }
+  ]
+}

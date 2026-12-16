@@ -1,0 +1,25 @@
+{
+  "_id": "orders-service",
+  "advancedOAuth2ClientConfig": {
+    "grantTypes": [
+      "client_credentials",
+      "password",
+      "authorization_code",
+      "refresh_token"
+    ]
+  },
+  "coreOAuth2ClientConfig": {
+    "clientType": "Confidential",
+    "defaultScopes": [
+      "fr:idm:*"
+    ],
+    "redirectionUris": [
+      "&{esv.app.url}/callback"
+    ],
+    "scopes": [
+      "fr:idm:*",
+      "openid"
+    ],
+    "userpassword": "${CLIENT_SECRET_ORDERS}"
+  }
+}
