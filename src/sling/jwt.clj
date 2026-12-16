@@ -73,6 +73,15 @@
     (.update sg (.getBytes input "UTF-8"))
     (.verify sg (if (str/starts-with? alg "ES") (der sig) sig))))
 
+(defn signed-by?
+  "Is `sig` the signature of `data` by this public JWK (its :alg says how). ECDSA signatures come
+  as DER here, which is how authenticators send them."
+  [{:keys [alg] :as jwk} ^bytes data ^bytes sig]
+  (let [sg (Signature/getInstance (algs alg))]
+    (.initVerify sg (jwk->public jwk))
+    (.update sg data)
+    (.verify sg sig)))
+
 (defn sign
   "Compact JWS of `claims` with `key`. `header` adds to {alg typ kid}."
   ([key claims] (sign key claims {}))

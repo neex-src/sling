@@ -115,9 +115,11 @@
           :callbacks [{:type \"NameCallback\" :value \"x\"}] :existing-session {}}
   Returns {:outcome s|nil :action {...} :callbacks [{:type :args}] :shared {} :transient {} :logs [] :error s|nil}.
   :shared/:transient hold only what the script wrote. With {:legacy true} the script runs with the
-  legacy (1.0) bindings of legacy.js layered on top; :name is the script's `scriptName`."
+  legacy (1.0) bindings of legacy.js layered on top; :name is the script's `scriptName`. :prelude is
+  JS run before the script (globals of its context), :return an expression whose value comes back
+  as :value."
   ([source input services] (run-script source input services {}))
-  ([source input services {:keys [legacy] script-name :name}]
+  ([source input services {:keys [legacy prelude-js return] script-name :name}]
    (let [host (reify ProxyExecutable
                 (execute [_ args]
                   (let [op (.asString ^Value (aget args 0))
@@ -147,15 +149,19 @@
                          (doseq [k (.getMemberKeys lb)] (.putMember globals k (.getMember lb k)))
                          l)
                        env)]
+           (when prelude-js (.eval ctx (Source/create "js" ^String prelude-js)))
            (.eval ctx (Source/create "js" ^String source))
            (vreset! env* env)
-           (let [r (result)
+           (let [value (when return
+                         (json/parse-string
+                          (.asString (.eval ctx (Source/create "js" (str "JSON.stringify(" return ")")))) true))
+                 r (result)
                  a (:action r)]
              (-> r
                  (update :shared update-keys name)
                  (update :transient update-keys name)
                  (cond-> a (update-in [:action :sessionProps] update-keys name))
-                 (assoc :outcome (:outcome a) :error nil)))))
+                 (assoc :outcome (:outcome a) :error nil :value value)))))
          (catch Exception e
            {:outcome nil :callbacks [] :shared {} :transient {}
             :logs (if @env* (try (vec (:logs (result))) (catch Exception _ [])) [])

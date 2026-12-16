@@ -7,6 +7,13 @@
     IncrementLoginCountNode  LoginCountDecisionNode  QueryFilterDecisionNode
     AttributePresentDecisionNode  AccountActiveDecisionNode  RetryLimitDecisionNode
     AccountLockoutNode  ChoiceCollectorNode  MessageNode  SetSessionPropertiesNode
+    AnonymousUserNode  SessionDataNode  SetCustomCookieNode  SetFailureUrlNode  TimerStartNode
+    TimerStopNode  PollingWaitNode  AttributeValueDecisionNode  TermsAndConditionsDecisionNode
+    AgentDataStoreDecisionNode  PassthroughAuthenticationNode  ConfigProviderNode
+    product-Saml2Node  product-WriteFederationInformationNode
+
+  Stand-ins, since the other side is not here: passthrough authentication checks the :users of
+  services.edn, and the SAML node asks who the identity provider signed in.
 
   Conventions taken from the docs: the username goes to shared state `username`, the password to
   transient `password`, collected profile fields to `objectAttributes` (shared, the password in the
@@ -15,17 +22,19 @@
   `<nodeId>.retryCount`."
   (:require [clojure.string :as str]
             [sling.engine :as engine]
-            [sling.idm :as idm]))
+            [sling.idm :as idm]
+            [sling.log :as log]
+            [sling.oauth :as oauth]))
 
 (defn- idm-of [tenant] (get-in tenant [:services :idm]))
 
-(defn- identity-type [tenant session cfg]
+(defn identity-type [tenant session cfg]
   (let [r (or (:identityResource cfg) (get-in tenant [:trees (:journey session) :identityResource]))]
     (if r (str/replace r #"^managed/" "") (str (get-in tenant [:services :realm] "alpha") "_user"))))
 
 (defn- obj-attrs [session] (merge (get-in session [:shared "objectAttributes"]) (get-in session [:transient "objectAttributes"])))
 
-(defn- the-user
+(defn the-user
   "The user the journey has identified so far: by shared _id, else by `attr` (userName by default)."
   [{:keys [tenant session config]}]
   (let [store (idm-of tenant)
@@ -123,7 +132,7 @@
       {:callbacks [{:type "ChoiceCallback" :args {:prompt (:prompt config) :choices choices
                                                    :defaultChoice (max 0 (.indexOf choices (:defaultChoice config)))}}]})))
 
-(defn- localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
+(defn localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
 
 (defmethod engine/run-node "MessageNode" [{:keys [config inputs]}]
   (if (seq inputs)
@@ -234,3 +243,110 @@
       {:error (str "Expecting only one header value for username and/or password but size is "
                    (max (count users) (count passwords)) ".")}
       :else {:outcome "hasCredentials" :shared {"username" (first users)} :transient {"password" (first passwords)}})))
+
+;; ---- session and timing --------------------------------------------------------------------
+
+(defmethod engine/run-node "AnonymousUserNode" [{:keys [config]}]
+  {:outcome "outcome" :shared {"username" (or (:anonymousUserName config) "anonymous")}})
+
+(defmethod engine/run-node "SessionDataNode" [{:keys [config session]}]
+  (let [v (get (:existing session) (:sessionDataKey config))]
+    (cond-> {:outcome "outcome"} (some? v) (assoc :shared {(:sharedStateKey config) v}))))
+
+(defmethod engine/run-node "SetCustomCookieNode" [{:keys [config]}]
+  {:outcome "outcome" :cookies [config]})
+
+(defmethod engine/run-node "SetFailureUrlNode" [{:keys [config]}]
+  {:outcome "outcome" :failure-url (:failureUrl config)})
+
+(defn- timer-key [config] (or (:startTimeAttribute config) "TimerNodeStartTime"))
+
+(defmethod engine/run-node "TimerStartNode" [{:keys [config]}]
+  {:outcome "outcome" :shared {(timer-key config) (System/currentTimeMillis)}})
+
+(defmethod engine/run-node "TimerStopNode" [{:keys [config session tenant]}]
+  (when-let [start (get-in session [:shared (timer-key config)])]
+    (log/line (:services tenant) "timer" (timer-key config) (str (- (System/currentTimeMillis) start) " ms")))
+  {:outcome "outcome"})
+
+(defmethod engine/run-node "PollingWaitNode" [{:keys [config session inputs]}]
+  (let [k (str (:_id config) ".polling")
+        [until polls] (get-in session [:shared k])
+        now (System/currentTimeMillis)
+        wait (fn [until polls]
+               {:shared {k [until polls]}
+                :callbacks (cond-> [{:type "PollingWaitCallback"
+                                     :args {:output {:waitTime (str (max 0 (- until now)))
+                                                     :message (str (localized (:waitingMessage config)))}
+                                            :output-only true}}]
+                             ;; 100: no button pressed
+                             (:exitable config) (conj {:type "ConfirmationCallback"
+                                                       :args {:prompt "" :defaultOption 100
+                                                              :options [(or (localized (:exitMessage config)) "Exit")]}}))})
+        done (fn [outcome] {:outcome outcome :shared {k nil}})]
+    (cond
+      (nil? until) (wait (+ now (* 1000 (or (:secondsToWait config) 8))) 0)
+      (#{0 "0"} (:value (first inputs))) (done "EXITED")
+      (>= now until) (done "DONE")
+      (and (:spamDetectionEnabled config) (>= polls (or (:spamDetectionTolerance config) 3))) (done "SPAM")
+      :else (wait until (inc polls)))))
+
+;; ---- more decisions ------------------------------------------------------------------------
+
+(defmethod engine/run-node "AttributeValueDecisionNode" [{:keys [config] :as ctx}]
+  (let [u (the-user ctx)
+        v (get-in u (map keyword (str/split (str (:comparisonAttribute config)) #"/")))]
+    {:outcome (if (and u (if (= "EQUALS" (:comparisonOperation config))
+                           (some #(= (str %) (str (:comparisonValue config))) (if (sequential? v) v [v]))
+                           (some? v)))
+                "true" "false")}))
+
+(defmethod engine/run-node "TermsAndConditionsDecisionNode" [{:keys [tenant] :as ctx}]
+  (let [active (get-in tenant [:idm-config "selfservice.terms" :active])]
+    {:outcome (if (and active (= active (get-in (the-user ctx) [:_meta :termsAccepted :termsVersion]))) "true" "false")}))
+
+(defmethod engine/run-node "AgentDataStoreDecisionNode" [{:keys [tenant session]}]
+  (let [agent (get (oauth/clients tenant) (get-in session [:shared "username"]))
+        secret (get-in session [:transient "password"])]
+    {:outcome (if (and agent secret (= secret (:secret agent))) "true" "false")}))
+
+(defmethod engine/run-node "PassthroughAuthenticationNode" [{:keys [tenant session]}]
+  (let [user (get-in session [:shared "username"])
+        password (get-in session [:transient "password"])]
+    {:outcome (cond (not (and (seq user) (seq password))) "MISSING_INPUT"
+                    (= password (get-in tenant [:services :users user :password])) "AUTHENTICATED"
+                    :else "FAILED")}))
+
+;; ---- configuration provider ----------------------------------------------------------------
+
+(defmethod engine/run-node "ConfigProviderNode" [{:keys [tenant session config all-inputs] :as ctx}]
+  (if-let [found (get-in tenant [:scripts (:script config)])]
+    (let [r (engine/run-node-script tenant session all-inputs found {:return "typeof config === 'undefined' ? null : config"})]
+      (if (or (:error r) (not (map? (:value r))))
+        (do (log/line (:services tenant) "journey" "configuration provider" (or (:error r) "set no `config`"))
+            {:outcome "CONFIGURATION_FAILURE"})
+        (engine/run-node (assoc ctx :type (:nodeType config) :config (assoc (:value r) :_id (:_id config))))))
+    {:error (str "script " (pr-str (:script config)) " not found")}))
+
+;; ---- federation: no SAML runs here ---------------------------------------------------------
+
+(defmethod engine/run-node "product-Saml2Node" [{:keys [tenant session config inputs]}]
+  (let [idp (or (not-empty (:idpEntityId config)) "the identity provider")]
+    (if-not (seq inputs)
+      {:callbacks [{:type "NameCallback" :args {:prompt (str "Stand-in for " idp ": sign in as")}}]}
+      (let [who (str (:value (first inputs)))
+            store (idm-of tenant)
+            type (identity-type tenant session config)
+            u (when store (or (idm/find-by store type :userName who) (idm/find-by store type :mail who)))
+            link {"sling.federation" (str idp "|" who)}]
+        (if u
+          {:outcome "ACCOUNT_EXISTS" :shared (merge link {"username" (:userName u) "_id" (:_id u)})}
+          {:outcome "NO_ACCOUNT" :shared (merge link {"username" who} (shared-attrs session {:userName who :mail who}))})))))
+
+(defmethod engine/run-node "product-WriteFederationInformationNode" [{:keys [tenant session config] :as ctx}]
+  (let [u (the-user ctx)
+        link (get-in session [:shared "sling.federation"])]
+    (when (and u link)
+      (idm/patch! (idm-of tenant) (identity-type tenant session config) (:_id u)
+                  [{:operation "replace" :field "/aliasList" :value (vec (distinct (conj (vec (:aliasList u)) link)))}])))
+  {:outcome "outcome"})

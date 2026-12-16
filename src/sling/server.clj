@@ -89,6 +89,26 @@
                          :props (:props session) :auth-time (jwt/now)})
     [id (str (:cookie-name opts) "=" id "; Path=/; HttpOnly; SameSite=Lax")]))
 
+(defn- set-cookie
+  "The Set-Cookie header for a Set Custom Cookie node's settings. A domain the page is not served
+  under is left out, or the browser would drop the cookie."
+  [req {:keys [name value maxAge domain path useSecureCookie useHttpOnlyCookie sameSite]}]
+  (let [host (some-> (web/header req "host") (str/replace #":\d+$" ""))
+        domain (some-> (not-empty domain) (str/replace #"^\." ""))]
+    (str/join "; " (cond-> [(str name "=" value) (str "Path=" (or (not-empty path) "/"))]
+                     (not-empty (str maxAge)) (conj (str "Max-Age=" maxAge))
+                     (and domain host (or (= host domain) (str/ends-with? host (str "." domain)))) (conj (str "Domain=" domain))
+                     useSecureCookie (conj "Secure")
+                     useHttpOnlyCookie (conj "HttpOnly")
+                     sameSite (conj (str "SameSite=" (str/capitalize (str sameSite))))))))
+
+(defn- existing-session
+  "The caller's current session in this realm."
+  [srv req realm]
+  (when-let [s (oauth/sso-session srv req)]
+    (when (= realm (:realm s))
+      (merge (:props s) {"UserId" (:username s) "UserToken" (:username s)}))))
+
 (defn- authenticate [{:keys [tenant sessions] :as srv} req realm]
   (let [t (store/in-realm @tenant realm)
         waiting #(let [s (get @sessions %)] (when (= realm (:realm s)) s))
@@ -108,7 +128,8 @@
                 (engine/resume t s (:callbacks in))
                 {:status :failure :reason "unknown or expired authId" :session nil})
               :else
-              (engine/start t journey {:headers (:headers req) :parameters (:query req) :cookies (web/cookies req)}))
+              (engine/start t journey {:headers (:headers req) :parameters (:query req) :cookies (web/cookies req)
+                                       :existing (existing-session srv req realm)}))
         dbg (when debug? {:_sling {:reason (:reason res) :trace (get-in res [:session :trace])
                                         :sessionProperties (get-in res [:session :props])}})]
     (when (and (:authId in) (waiting (:authId in)) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
@@ -121,8 +142,10 @@
       :success (let [[id cookie] (sso-from srv realm (:session res))]
                  (assoc-in (web/json 200 (merge {:tokenId id :successUrl (str "/enduser/?realm=/" realm)
                                                  :realm (str "/" realm)} dbg))
-                           [:headers "Set-Cookie"] [cookie]))
-      (web/json 401 (merge {:code 401 :reason "Unauthorized" :message "Login failure"} dbg)))))
+                           [:headers "Set-Cookie"] (into [cookie] (map #(set-cookie req %) (get-in res [:session :cookies])))))
+      (web/json 401 (merge {:code 401 :reason "Unauthorized" :message "Login failure"}
+                           (when-let [url (get-in res [:session :failure-url])] {:detail {:failureUrl url}})
+                           dbg)))))
 
 (defn- update-files!
   "Writes happen inside: one at a time, never twice."
