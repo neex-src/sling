@@ -10,7 +10,8 @@
   Results: {:status :callbacks|:suspended|:success|:failure, :callbacks [wire], :session s, :reason str}.
   A node may suspend the journey ({:suspend {:id :message}}); resume-suspended picks it up again.
   Wire callbacks have the shape /json/authenticate sends (type, output[], input[] named IDTokenN)."
-  (:require [sling.idm :as idm]
+  (:require [clojure.string :as str]
+            [sling.idm :as idm]
             [sling.log :as log]
             [sling.script :as script]))
 
@@ -37,7 +38,10 @@
                               :input (in (or (:defaultOption args) 0))}
       ;; the platform callbacks (ValidatedCreate*, *AttributeInputCallback ...): output as the node gives it
       (cond-> {:type type :output (mapv (fn [[k v]] {:name (name k) :value v}) (:output args))}
-        (not (:output-only args)) (assoc :input (in (:default args)))))))
+        (not (:output-only args))
+        (assoc :input (cond-> (in (:default args))
+                        ;; the SDKs set this to check a value without going on
+                        (str/starts-with? type "Validated") (conj {:name (str "IDToken" n "validateOnly") :value false})))))))
 
 (defn- wire [specs]
   (loop [specs specs n 1 acc []]
@@ -57,6 +61,7 @@
            output? (assoc :output true)
            (= "HiddenValueCallback" (:type spec)) (assoc :id (get-in spec [:args :id]))
            (get-in spec [:args :output :name]) (assoc :name (get-in spec [:args :output :name]))
+           (contains? #{true "true"} (some-> cb :input second :value)) (assoc :validate-only true)
            (:child spec) (assoc :child (:child spec))))))
 
 ;; ---- nodes -----------------------------------------------------------------------------------

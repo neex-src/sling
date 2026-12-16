@@ -29,6 +29,7 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [sling.access :as access]
             [sling.am :as am]
             [sling.engine :as engine]
             [sling.frconfig :as frconfig]
@@ -59,22 +60,77 @@
                  (oauth/sso-session srv req)
                  (some-> (web/header req "iplanetdirectorypro") (#(get @(:sso srv) %)))))))
 
+(defn- caller
+  "Who is asking /openidm: {:admin true} (dev token, service account, a client's own token), a
+  managed user as {:id :realm :roles}, or nil when nobody signed in."
+  [srv req]
+  (let [tok (web/bearer req)
+        claims (some->> tok (oauth/token-claims srv))
+        sso (or (oauth/sso-session srv req)
+                (some->> (web/header req "iplanetdirectorypro") (get @(:sso srv))))
+        user (fn [realm id]
+               (let [realm (store/realm-of @(:tenant srv) realm)]
+                 {:id id :realm realm
+                  :roles (access/roles (idm/read-obj (:idm srv) (str realm "_user") id))}))]
+    (cond
+      (and tok (= tok (get-in srv [:opts :dev-token]))) {:admin true}
+      claims (if (or (= "client_credentials" (:grant_type claims)) (= "service-account" (:client_id claims)))
+               {:admin true}
+               (user (subs (:realm claims) 1) (:sub claims)))
+      sso (user (:realm sso) (:user-id sso)))))
+
 (defn- idm-context
   "The request context an IDM script sees as `context`, from whoever is calling."
   [srv req realm]
   (let [claims (some->> (web/bearer req) (oauth/token-claims srv))
         sso (oauth/sso-session srv req)
-        realm (store/realm-of @(:tenant srv) (or (:realm sso) (some-> (:realm claims) (subs 1)) realm))]
-    {:security {:authenticationId (or (:subname claims) (:username sso) "local-dev")
-                :authorization {:id (or (:sub claims) (:user-id sso) "local-dev")
-                                :component (if (and sso (not claims)) (str "managed/" realm "_user") "internal/user")
-                                :roles (if (and sso (not claims)) ["internal/role/openidm-authorized"] ["internal/role/openidm-admin"])
+        {:keys [admin id roles] :as who} (caller srv req)]
+    {:security {:authenticationId (or (:subname claims) (:username sso) (if admin "local-dev" "anonymous"))
+                :authorization {:id (cond admin (or (:sub claims) "local-dev") who id :else "anonymous")
+                                :component (if (and who (not admin)) (str "managed/" (:realm who) "_user") "internal/user")
+                                :roles (cond admin ["internal/role/openidm-admin"]
+                                             who (vec (sort roles))
+                                             :else ["internal/role/openidm-reg"])
                                 :scopes (vec (:scope claims))}}
      :http {:method (:method req) :path (:path req) :headers (update-vals (:headers req) first)}}))
 
+(defn- touched
+  "The properties a PATCH or PUT from outside changes."
+  [srv req type id]
+  (let [body (try (web/json-body req) (catch Exception _ nil))]
+    (case (openidm/rest-method req)
+      "patch" (for [op body] (str/replace (str (:field op)) #"^/|/.*$" ""))
+      "update" (let [old (idm/read-obj (:idm srv) type id)]
+                 (for [[k v] (dissoc body :_id :_rev) :when (not= v (get old k))] (name k)))
+      nil)))
+
+(defn- openidm-allowed?
+  "Without an access export: any session or fr:idm:* token. With one: administrators the same,
+  end users and anonymous callers only what its rules give them."
+  [srv req]
+  (let [rules (get-in @(:tenant srv) [:idm-config "access" :configs])
+        {:keys [admin] :as who} (caller srv req)
+        signed-in (allowed? srv req "fr:idm:*")]
+    (if (or (nil? rules) admin)
+      signed-in
+      (let [resource (subs (:path req) (count "/openidm/"))
+            [_ type id] (re-matches #"managed/([^/]+)/([^/]+)" resource)]
+        (and (if who signed-in (not (web/header req "authorization")))
+             (access/allowed?
+              rules
+              {:caller (or who {:id "anonymous" :roles #{}})
+               :resource resource
+               :method (openidm/rest-method req)
+               :action (web/param req "_action")
+               :patch-fields (when type (touched srv req type id))
+               :editable (into #{} (for [[k p] (get-in @(:tenant srv) [:managed-schemas type :schema :properties])
+                                         :when (:userEditable p)]
+                                     (name k)))}))))))
+
 (defn- deny [srv req]
-  (if (or (web/bearer req) (web/header req "authorization"))
-    (web/error 403 "token lacks the scope this endpoint needs")
+  (if (or (web/bearer req) (web/header req "authorization") (web/header req "iplanetdirectorypro")
+          (oauth/sso-session srv req))
+    (web/error 403 "not allowed: the token lacks the scope, or no access rule gives this caller the request")
     (web/error 401 "Access Denied")))
 
 ;; ---- journeys ------------------------------------------------------------------------------
@@ -236,6 +292,7 @@
      [#"^/$" :am :home]
      [#"^/openidm/managed/([^/]+)(?:/([^/]+))?$" :idm :idm]
      [#"^/openidm/endpoint/([^/]+)(?:/(.+))?$" :idm :endpoint]
+     [#"^/openidm/policy/managed/([^/]+)(?:/([^/]+))?$" :idm :policy]
      [#"^/openidm/system/([^/]+)/([^/]+)(?:/([^/]+))?$" :idm :system]
      [#"^/openidm/recon$" :idm :recon]
      [#"^/openidm/config(?:/(.+))?$" :idm :config]
@@ -271,26 +328,29 @@
                                        (manage srv req r kind (vec (drop 2 m)))
                                        (deny srv req))
             :oauth (oauth/handle srv req (or (second m) (web/param req "realm") "root") (nth m 2))
-            :login-page (am/login-page @tenant)
+            :login-page (am/login-page @tenant (web/param req "realm") (web/param req "authIndexValue"))
             :home (web/redirect "/am/XUI/")
             ;; what a journey export also reads; this tenant has none of them
             :empty (if (allowed? srv req "fr:am:*") (web/json 200 {:result [] :resultCount 0}) (deny srv req))
-            :idm (if (allowed? srv req "fr:idm:*")
+            :policy (if (openidm-allowed? srv req)
+                      (openidm/handle-policy (:openidm srv) req (nth m 1) (nth m 2))
+                      (deny srv req))
+            :idm (if (openidm-allowed? srv req)
                    (openidm/handle-managed (:openidm srv) (idm-context srv req realm) req (nth m 1) (nth m 2))
                    (deny srv req))
             ;; end users call custom endpoints too, with their session; the script decides
-            :endpoint (if (allowed? srv req "fr:idm:*")
+            :endpoint (if (openidm-allowed? srv req)
                         (openidm/handle-endpoint (:openidm srv) (idm-context srv req realm) req (nth m 1) (nth m 2))
                         (deny srv req))
-            :system (if (allowed? srv req "fr:idm:*")
+            :system (if (openidm-allowed? srv req)
                       (openidm/handle-managed (:openidm srv) (idm-context srv req realm) req
                                               (str "system/" (nth m 1) "/" (nth m 2)) (nth m 3))
                       (deny srv req))
-            :recon (if (allowed? srv req "fr:idm:*")
+            :recon (if (openidm-allowed? srv req)
                      (try (web/json 200 (openidm/recon (:openidm srv) (idm-context srv req realm) (web/param req "mapping")))
                           (catch clojure.lang.ExceptionInfo e (web/error (or (:code (ex-data e)) 400) (ex-message e))))
                      (deny srv req))
-            :config (if (allowed? srv req "fr:idm:*")
+            :config (if (openidm-allowed? srv req)
                       (let [r (openidm/handle-config (:openidm srv) req (second m))]
                         (when (and (= "PUT" (:method req)) (= 200 (:status r))) (persist! srv realm :config (second m)))
                         r)
@@ -310,14 +370,28 @@
 
 ;; ---- CORS ----------------------------------------------------------------------------------
 
+(defn- exported-origins
+  "The origins the export's CORS config accepts, wherever it lists them."
+  [t]
+  (set (for [x (tree-seq coll? #(if (map? %) (vals %) %) (:cors t))
+             :when (and (map? x) (not= false (:enabled x)))
+             k [:acceptedOrigins :allowedOrigins]
+             :let [v (get x k)]
+             o (if (string? v) (str/split v #"\s*,\s*") v)]
+         o)))
+
 (defn- origin-allowed?
-  "An SPA's origin may call with credentials: those in :cors-origins, or by default any page
-  served from localhost / 127.0.0.1, which is where a developer's SPA runs."
-  [{:keys [opts]} origin]
+  "An SPA's origin may call with credentials: those the export accepts, and those in
+  :cors-origins or, by default, any page served from localhost / 127.0.0.1, which is where a
+  developer's SPA runs."
+  [{:keys [opts tenant]} origin]
   (when origin
-    (if-let [allowed (:cors-origins opts)]
-      (contains? (set allowed) origin)
-      (boolean (re-matches #"https?://(localhost|127\.0\.0\.1)(:\d+)?" origin)))))
+    (let [exported (exported-origins @tenant)]
+      (or (contains? exported origin)
+          (contains? exported "*")
+          (if-let [allowed (:cors-origins opts)]
+            (contains? (set allowed) origin)
+            (boolean (re-matches #"https?://(localhost|127\.0\.0\.1)(:\d+)?" origin)))))))
 
 (defn with-cors
   "Answer preflights and add the CORS headers a browser needs for fetch(..., {credentials: 'include'})."
