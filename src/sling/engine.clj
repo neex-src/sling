@@ -184,10 +184,15 @@
                            (assoc :journey (:tree cfg) :node (:entryNodeId inner)))
                        nil (inc steps))
                 (fail s (str "inner journey " (pr-str (:tree cfg)) " does not exist")))
-              (let [r (run-node {:type type :config cfg :tenant t :session s
-                                  :inputs (vec (remove :output inputs)) :all-inputs inputs})]
+              (let [;; an outcome somebody set by hand, once: the node does not run
+                    forced (get (:forced s) node)
+                    s (cond-> s forced (update :forced dissoc node))
+                    r (if forced
+                        {:outcome forced}
+                        (run-node {:type type :config cfg :tenant t :session s
+                                   :inputs (vec (remove :output inputs)) :all-inputs inputs}))]
                 (cond
-                  (:error r) (fail (step! s t {:journey (:journey s) :node name :error (:error r)})
+                  (:error r) (fail (step! s t {:journey (:journey s) :node name :id node :error (:error r)})
                                    (str name ": " (:error r)))
 
                   (:suspend r)
@@ -214,7 +219,8 @@
                                        (:failure-url r) (assoc :failure-url (:failure-url r))
                                        (:cookies r) (update :cookies (fnil into []) (:cookies r)))
                                (assoc :pending nil)
-                               (step! t (cond-> {:journey (:journey s) :node name :outcome (:outcome r)}
+                               (step! t (cond-> {:journey (:journey s) :node name :id node :outcome (:outcome r)}
+                                          forced (assoc :forced true)
                                           (seq (:logs r)) (assoc :logs (:logs r)))))
                         nxt (goto-outcome t s' (:outcome r))]
                     (if (= ::dead-end nxt)
@@ -231,16 +237,19 @@
 
 (defn start
   "Begin `journey` for a request {:headers {name [v]} :parameters {name [v]} :cookies {name v}
-  :existing {property value}} (:existing: the session the caller already has)."
-  [t journey request]
-  (let [tree (get-in t [:trees journey])]
-    (ended t journey
-           (if (or (nil? tree) (false? (:enabled tree)))
-             (fail nil "Tree does not exist")
-             (advance t {:journey journey :node (:entryNodeId tree) :stack [] :shared {} :transient {} :props {}
-                         :existing (:existing request {})
-                         :request (merge {:headers {} :parameters {} :cookies {}} (dissoc request :existing)) :trace []}
-                      nil)))))
+  :existing {property value}} (:existing: the session the caller already has). `extra` goes into
+  the session it starts with (:shared, :forced {node-id outcome})."
+  ([t journey request] (start t journey request nil))
+  ([t journey request extra]
+   (let [tree (get-in t [:trees journey])]
+     (ended t journey
+            (if (or (nil? tree) (false? (:enabled tree)))
+              (fail nil "Tree does not exist")
+              (advance t (merge {:journey journey :node (:entryNodeId tree) :stack [] :shared {} :transient {} :props {}
+                                 :existing (:existing request {})
+                                 :request (merge {:headers {} :parameters {} :cookies {}} (dissoc request :existing)) :trace []}
+                                extra)
+                       nil))))))
 
 (defn resume
   "Continue a session that is waiting for callbacks. `client` is the callbacks array the client posted back."

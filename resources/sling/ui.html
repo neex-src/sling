@@ -29,6 +29,16 @@
   .ok { color: var(--ok); }
   #msg { margin-left: auto; color: var(--bad); }
   textarea { width: 40em; height: 8em; }
+  .bar { padding: 4px 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; border-top: 1px dashed var(--line); }
+  svg { font: 12px ui-monospace, Menlo, Consolas, monospace; }
+  svg .node rect, svg .node ellipse { fill: Canvas; stroke: var(--dim); }
+  svg .node.taken rect, svg .node.taken ellipse { stroke: var(--ok); stroke-width: 3; }
+  svg .node.failed rect { stroke: var(--bad); stroke-width: 3; }
+  svg .node.inner { cursor: pointer; }
+  svg text { fill: CanvasText; }
+  svg path { fill: none; stroke: var(--line); stroke-width: 1.5; }
+  svg path.taken { stroke: var(--ok); stroke-width: 3; }
+  svg .label { fill: var(--dim); font-size: 10px; }
 </style>
 <header id="tabs"></header>
 <main id="main"></main>
@@ -132,6 +142,7 @@ function titleOf(req, e, journey) {
   const q = e.data.query || {};
   const what = e.data.path.endsWith("/authenticate")
     ? "journey " + (journey || q.authIndexValue?.[0] || "(start)")
+    : e.data.path.endsWith("/api/retry") ? "journey " + (journey || "") + " (run again)"
     : e.data.method + " " + e.data.path;
   return e.at + "  " + what + "  " + e.data.status;
 }
@@ -150,11 +161,44 @@ function addEvent(e) {
     if (groups.size > 300) { const [old, o] = groups.entries().next().value; o.el.remove(); groups.delete(old); }
   }
   // the journey's own lines name it, the request's path only the first time
-  if (e.kind === "journey" && e.data) g.journey = e.data.journey;
+  if ((e.kind === "journey" || e.kind === "step") && e.data) g.journey = e.data.journey;
   if (e.kind === "request") g.request = e;
   if (g.request) g.title.textContent = titleOf(e.request, g.request, g.journey);
+  if (e.kind === "step") g.el.append(stepBar(e.data));
   if (isBad(e)) g.el.classList.add("bad");
   g.body.append(lineOf(e));
+}
+
+async function retry(step, how, out) {
+  const res = await fetch("/sling/api/retry", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                    body: JSON.stringify({ step, ...how }) });
+  const r = await res.json();
+  if (r.callbacks) {
+    const realm = how.realm ? "?realm=/" + encodeURIComponent(how.realm) : "";
+    out.replaceChildren("it asks for more: ", h("a", { target: "_blank",
+      href: "/am/XUI/" + realm + "#resume=" + encodeURIComponent(JSON.stringify(r)) }, "answer it in the sign-in page"));
+  } else out.replaceChildren(r.tokenId ? "signed in" : (r.message || "failed"));
+}
+
+function stepBar(d) {
+  const out = h("span", {});
+  const again = how => retry(d.step, { realm: d.realm, ...how }, out);
+  const btn = (label, act) => h("button", { onclick: act }, label);
+  return h("div", { class: "bar" },
+    btn("run again", () => again({})),
+    btn("with other state", () => {
+      const v = prompt('state to merge in first, as JSON: {"name": "value"}');
+      if (v) try { again({ shared: JSON.parse(v) }); } catch (e) { say("not JSON: " + e.message); }
+    }),
+    ...(d.outcomes || []).map(o => btn('"' + d.node + '" says ' + o, () => again({ force: o }))),
+    btn("draw", () => { drawn = { realm: d.realm, name: d.journey, run: d.run }; openTab("Journeys"); }),
+    btn("save as test", async () => {
+      const name = prompt("name of the test");
+      if (!name) return;
+      try { const r = await api("/sling/api/test", { step: d.step, name }); out.replaceChildren("saved " + r.saved + ", run with: bb replay"); }
+      catch (e) { out.replaceChildren(e.message); }
+    }),
+    out);
 }
 
 function runs() {
@@ -277,19 +321,168 @@ function debuggerHelp() {
     : h("p", {}, "This server runs without a debugger (port busy, or --debug 0)."));
 }
 
+/* ---- journeys --------------------------------------------------------------------------- */
+const SUCCESS = "70e691a5-1e33-4ac3-a356-e7b6d60d92e0", FAILURE = "e301438c-0bd0-429c-ab0c-66126501069a";
+let drawn = null;       // {realm, name, run}
+
+function s(tag, attrs, ...kids) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (k.startsWith("on")) e[k] = v; else if (v != null) e.setAttribute(k, v);
+  e.append(...kids.filter(x => x != null));
+  return e;
+}
+
+// what a run did in a journey: the nodes it went through and the way out of each
+function taken(run, name) {
+  const requests = new Set(events.filter(e => e.kind === "step" && e.data.run === run).map(e => e.request));
+  const nodes = new Map();
+  for (const e of events)
+    if (e.kind === "journey" && e.data?.id && e.data.journey === name && requests.has(e.request))
+      nodes.set(e.data.id, e.data.error ? null : e.data.outcome);
+  return nodes;
+}
+
+// where the journey editor put the nodes; in columns by distance from the start when it says nothing
+function place(j) {
+  const at = new Map(j.nodes.map(n => [n.id, { x: n.x || 0, y: n.y || 0 }]));
+  at.set(SUCCESS, j.static?.[SUCCESS]); at.set(FAILURE, j.static?.[FAILURE]);
+  if (j.nodes.some(n => n.x || n.y)) return at;
+  const byId = new Map(j.nodes.map(n => [n.id, n])), depth = new Map([[j.entry, 0]]), queue = [j.entry];
+  for (let i = 0; i < queue.length; i++)
+    for (const to of Object.values(byId.get(queue[i])?.to || {}))
+      if (!depth.has(to)) { depth.set(to, depth.get(queue[i]) + 1); queue.push(to); }
+  const deepest = Math.max(0, ...depth.values()) + 1, used = {};
+  for (const id of [...new Set([...queue, ...byId.keys(), SUCCESS, FAILURE])]) {
+    const d = id === SUCCESS || id === FAILURE ? deepest : depth.get(id) ?? deepest;
+    used[d] = (used[d] ?? -1) + 1;
+    at.set(id, { x: d * 260, y: used[d] * 90 });
+  }
+  return at;
+}
+
+function drawing(j, path) {
+  const W = 180, H = 44, at = place(j);
+  const xs = [...at.values()].filter(x => x).map(p => p.x), ys = [...at.values()].filter(x => x).map(p => p.y);
+  const x0 = Math.min(...xs) - 20, y0 = Math.min(...ys) - 40;
+  const width = Math.max(...xs) - x0 + W + 40, height = Math.max(...ys) - y0 + H + 40;
+  const edges = [], boxes = [];
+  for (const n of j.nodes) {
+    const from = at.get(n.id);
+    Object.entries(n.to || {}).forEach(([outcome, to], i, all) => {
+      const end = at.get(to);
+      if (!from || !end) return;
+      const ax = from.x + W, ay = from.y + H * (i + 1) / (all.length + 1), bx = end.x, by = end.y + H / 2;
+      const bend = Math.max(40, Math.abs(bx - ax) / 2);
+      const went = path.get(n.id) === outcome;
+      edges.push(s("path", { class: went ? "taken" : null, d: `M${ax},${ay} C${ax + bend},${ay} ${bx - bend},${by} ${bx},${by}` }));
+      if (all.length > 1 || went) edges.push(s("text", { class: "label", x: ax + 6, y: ay - 3 }, outcome));
+    });
+    const cls = "node" + (path.has(n.id) ? (path.get(n.id) === null ? " failed" : " taken") : "") + (n.inner ? " inner" : "");
+    const short = t => t && t.length > 24 ? t.slice(0, 23) + "\u2026" : t;
+    boxes.push(s("g", { class: cls, onclick: n.inner ? () => { drawn = { ...drawn, name: n.inner }; render(); } : null },
+      s("title", {}, n.name + " (" + n.type + ")" + (n.inner ? ", click to open " + n.inner : "")),
+      s("rect", { x: from.x, y: from.y, width: W, height: H, rx: 6 }),
+      s("text", { x: from.x + 8, y: from.y + 18 }, short(n.name || n.type)),
+      s("text", { class: "label", x: from.x + 8, y: from.y + 34 }, short(n.inner ? "> " + n.inner : n.type))));
+  }
+  for (const [id, label] of [[SUCCESS, "success"], [FAILURE, "failure"]]) {
+    const p = at.get(id);
+    if (p) boxes.push(s("g", { class: "node" }, s("ellipse", { cx: p.x + 40, cy: p.y + H / 2, rx: 40, ry: H / 2 }),
+                        s("text", { x: p.x + 16, y: p.y + H / 2 + 4 }, label)));
+  }
+  const start = at.get(j.entry);
+  if (start) boxes.push(s("text", { class: "label", x: start.x, y: start.y - 8 }, "start"));
+  return s("svg", { width, height, viewBox: `${x0} ${y0} ${width} ${height}` }, ...edges, ...boxes);
+}
+
+async function journeys() {
+  const all = await api("/sling/api/journeys");
+  const lastRun = [...events].reverse().find(e => e.kind === "step")?.data;
+  drawn ??= lastRun ? { realm: lastRun.realm, name: lastRun.journey, run: lastRun.run }
+                    : { realm: all[0].realm, name: all[0].names[0] };
+  if (!drawn.name) return put(main, "no journeys");
+  const j = await api("/sling/api/journey?realm=" + encodeURIComponent(drawn.realm) + "&name=" + encodeURIComponent(drawn.name));
+  if (tab !== "Journeys") return;
+  const pick = h("select", { onchange: e => { const [realm, name] = JSON.parse(e.target.value); drawn = { realm, name, run: drawn.run }; render(); } },
+    ...all.flatMap(r => r.names.map(n => h("option", { value: JSON.stringify([r.realm, n]), selected: r.realm === drawn.realm && n === drawn.name ? "" : null }, r.realm + "  " + n))));
+  const run = drawn.run ?? [...events].reverse().find(e => e.kind === "step" && e.data.realm === drawn.realm)?.data.run;
+  put(main, h("p", {}, pick, " ", h("span", { class: "dim" }, run ? "green: the way run " + run + " went" : "no run of it yet")),
+      h("div", { style: "overflow:auto" }, drawing(j, taken(run, drawn.name))));
+}
+
+/* ---- users and sessions ----------------------------------------------------------------- */
+async function users() {
+  let list = await api("/sling/api/users");
+  const save = async user => {
+    try { await api("/sling/api/user", user); say(""); render(); } catch (e) { say(e.message); }
+  };
+  const signIn = async u => {
+    try { await api("/sling/api/signin", { realm: u.realm, userName: u.userName }); say("this browser is now signed in as " + u.userName); }
+    catch (e) { say(e.message); }
+  };
+  if (tab !== "Users") return;
+  const realm = h("select", {}, ...state.realms.map(r => h("option", {}, r)));
+  const name = h("input", { placeholder: "user name" }), pw = h("input", { placeholder: "password" }), mailBox = h("input", { placeholder: "mail" });
+  put(main, h("p", {}, realm, " ", name, " ", pw, " ", mailBox, " ",
+      h("button", { onclick: () => name.value && save({ realm: realm.value, userName: name.value, password: pw.value, data: mailBox.value ? { mail: mailBox.value } : {} }) }, "add")),
+    h("table", {}, h("tr", {}, ...["realm", "user", "password", "attributes (double click)", ""].map(x => h("th", {}, x))),
+      ...list.map(u => h("tr", {}, h("td", {}, u.realm), h("td", {}, u.userName),
+        editable(u.password, password => save({ ...u, password })),
+        editable(u.data, text => { try { save({ ...u, data: JSON.parse(text) }); } catch (e) { say("not JSON: " + e.message); } }),
+        h("td", {}, h("button", { onclick: () => signIn(u) }, "sign in as"), h("button", { onclick: () => confirm("delete " + u.userName + "?") && save({ ...u, delete: true }) }, "delete"))))));
+}
+
+async function sessions() {
+  const r = await api("/sling/api/sessions");
+  const end = async id => { await api("/sling/api/end", { id }); render(); };
+  const when = t => new Date(t * 1000).toLocaleTimeString();
+  if (tab !== "Sessions") return;
+  put(main, h("p", {}, h("button", { onclick: render }, "refresh")),
+    h("h3", {}, "sessions: " + r.sessions.length),
+    h("table", {}, ...r.sessions.map(x => h("tr", {}, h("td", {}, x.realm), h("td", {}, x.username), h("td", {}, when(x.since)),
+      h("td", {}, show(x.properties || {})), h("td", {}, h("button", { onclick: () => end(x.id) }, "end"))))),
+    h("h3", {}, "tokens: " + r.tokens.length),
+    h("table", {}, ...r.tokens.map(x => h("tr", {}, h("td", {}, x.kind),
+      h("td", {}, h("details", {}, h("summary", {}, (x.claims?.sub || "") + "  " + [x.claims?.scope || []].flat().join(" ") +
+                                                   (x.claims?.exp ? "  until " + when(x.claims.exp) : "")),
+                                    h("pre", {}, show(x.claims) + "\n\n" + x.id))),
+      h("td", {}, h("button", { onclick: () => end(x.id) }, "end"))))));
+}
+
+/* ---- search ----------------------------------------------------------------------------- */
+let query = "";
+function search() {
+  const out = h("table", {});
+  const input = h("input", { type: "search", placeholder: "a value, an ESV name, a script id", value: query });
+  const go = async () => {
+    query = input.value;
+    const hits = query ? await api("/sling/api/search?q=" + encodeURIComponent(query)) : [];
+    out.replaceChildren(...hits.map(x => h("tr", {}, h("td", {}, x.file + ":" + x.line), h("td", {}, x.text))));
+    say(query && !hits.length ? "nothing holds that" : "");
+  };
+  input.onkeydown = e => { if (e.key === "Enter") go(); };
+  put(main, h("p", {}, input, " ", h("button", { onclick: go }, "search")), out);
+  input.focus();
+  go();
+}
+
 /* ---- tabs ------------------------------------------------------------------------------- */
-const tabs = { Runs: runs, Values: values, Calls: calls, Mail: mail, Check: check, Debugger: debuggerHelp };
+const tabs = { Runs: runs, Journeys: journeys, Values: values, Calls: calls, Users: users, Sessions: sessions,
+               Mail: mail, Search: search, Check: check, Debugger: debuggerHelp };
 let tab = "Runs";
 function render() {
   list = null;
   for (const b of $("tabs").querySelectorAll("button")) b.className = b.textContent === tab ? "on" : "";
   Promise.resolve(tabs[tab]()).catch(e => say(e.message));
 }
-$("tabs").append(...Object.keys(tabs).map(name => h("button", { onclick: async () => {
+async function openTab(name) {
   tab = name;
+  say("");
   if (tab !== "Runs") state = await api("/sling/api/state");
   render();
-} }, name)), h("a", { href: "/am/XUI/", target: "_blank" }, "sign-in page"), h("span", { id: "msg" }));
+}
+$("tabs").append(...Object.keys(tabs).map(name => h("button", { onclick: () => openTab(name) }, name)),
+                 h("a", { href: "/am/XUI/", target: "_blank" }, "sign-in page"), h("span", { id: "msg" }));
 
 api("/sling/api/state").then(s => { state = s; render(); poll(); });
 </script>

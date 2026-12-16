@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [sling.engine :as engine]
+            [sling.replay :as replay]
             [sling.server :as server]
             [sling.ui :as ui])
   (:import (java.net URI)
@@ -49,11 +50,11 @@
     {:status (.statusCode r)
      :body (try (json/parse-string (.body r) true) (catch Exception _ (.body r)))}))
 
-(defn- login []
+(defn- login [& [password]]
   (let [path "/am/json/realms/root/realms/alpha/authenticate"]
     (loop [r (call "POST" path) n 0]
       (if-let [cbs (and (< n 5) (get-in r [:body :callbacks]))]
-        (recur (call "POST" path :body {:authId (get-in r [:body :authId]) :callbacks (engine/answer cbs ["ana" "ana-pw"])})
+        (recur (call "POST" path :body {:authId (get-in r [:body :authId]) :callbacks (engine/answer cbs ["ana" (or password "ana-pw")])})
                (inc n))
         r))))
 
@@ -113,3 +114,50 @@
     (is (= 403 (ask :host "attacker.example.test")) "a name pointed at 127.0.0.1")
     (is (= 403 (ask :origin "http://localhost:4200")) "a page of another origin")
     (is (= 400 (ask :method "POST" :type "text/plain")) "what a plain form can send")))
+
+(defn- post [path body]
+  (call "POST" (str "/sling/api/" path) :headers {"Content-Type" "application/json"} :body body))
+
+(defn- ask [path] (:body (call "GET" (str "/sling/api/" path))))
+
+(defn- last-step [] (:data (last (filter #(= "step" (:kind %)) (events)))))
+
+(deftest a-failed-step-can-be-run-again-past-the-node-that-failed
+  (is (= 401 (:status (login "wrong"))))
+  (let [{:keys [step node outcomes status]} (last-step)]
+    (is (= ["failure" "Check password" ["false" "true"]] [status node outcomes]))
+    (testing "as it was, it fails again"
+      (is (= 401 (:status (post "retry" {:step step})))))
+    (testing "made to say true, the journey goes on from there"
+      (is (= 200 (:status (post "retry" {:step step :force "true"}))))
+      (is (= "success" (:status (last-step)))))))
+
+(deftest a-saved-sign-in-says-when-it-stops-doing-what-it-did
+  (login)
+  (is (= 200 (:status (post "test" {:step (:step (last-step)) :name "ana signs in"}))))
+  (let [[f] (vec (.listFiles (ui/tests-dir (get-in *srv* [:source :overrides]))))
+        saved (read-string (slurp f))]
+    (is (= "ana-signs-in.edn" (.getName f)))
+    (is (nil? (replay/verdict (:expect saved) (replay/run-test *srv* saved))))
+    (change! "routes" risk {:status 200 :body "{\"score\":99}"})
+    (is (re-find #"Checks" (str (replay/verdict (:expect saved) (replay/run-test *srv* saved)))))))
+
+(deftest users-and-sessions
+  (testing "sign in without a journey"
+    (is (= 200 (:status (post "signin" {:realm "alpha" :userName "ana"}))))
+    (is (= "ana" (:username (first (:sessions (ask "sessions"))))))
+    (post "end" {:id (:id (first (:sessions (ask "sessions"))))})
+    (is (empty? (:sessions (ask "sessions")))))
+  (testing "a user added on the page can sign in, also after a reread, and can be taken out"
+    (post "user" {:realm "alpha" :userName "cy" :password "cy-pw" :data {:mail "cy@example.test"}})
+    (server/reread! *srv*)
+    (is (= "cy@example.test" (->> (ask "users") (filter #(= "cy" (:userName %))) first :data :mail)))
+    (is (= 200 (:status (post "signin" {:realm "alpha" :userName "cy"}))))
+    (post "user" {:realm "alpha" :userName "cy" :delete true})
+    (is (not-any? #(= "cy" (:userName %)) (ask "users")))))
+
+(deftest what-is-where
+  (is (some #(str/ends-with? (:file %) "checks.js") (ask "search?q=esv.risk.url")))
+  (is (= [{:realm "alpha" :names ["Login"]}] (filter #(= "alpha" (:realm %)) (ask "journeys"))))
+  (let [{:keys [entry nodes]} (ask "journey?realm=alpha&name=Login")]
+    (is (some #(= entry (:id %)) nodes))))

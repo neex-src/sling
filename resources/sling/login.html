@@ -212,5 +212,7 @@ if (back) {
   url = am + 'authenticate' + location.search;   // what the other side sent along reaches the journey
   state = JSON.parse(back);
 }
-authenticate(back ? state : undefined);
+// a step run again from the debug page: show what it asks and carry on from there
+if (location.hash.startsWith('#resume=')) render(JSON.parse(decodeURIComponent(location.hash.slice(8))));
+else authenticate(back ? state : undefined);
 </script>

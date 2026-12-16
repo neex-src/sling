@@ -196,34 +196,55 @@
     (when (= realm (:realm s))
       (merge (:props s) {"UserId" (:username s) "UserToken" (:username s)}))))
 
-(defn- authenticate [{:keys [tenant sessions] :as srv} req realm]
+;; A journey is answered one turn at a time (start, then one per round of callbacks). Each turn is
+;; kept as a step {:step :run :realm :turn :status :reason :trace}: the turn holds the state it
+;; started from, so it can be run again, and the trace is what it did.
+
+(def ^:private steps-kept 500)
+
+(defn- next-step! [history]
+  (:n (swap! history update :n inc)))
+
+(defn- keep-step! [history {:keys [step] :as entry}]
+  (swap! history update :steps (fn [steps]
+                                 (let [steps (assoc (or steps (sorted-map)) step entry)]
+                                   (if (> (count steps) steps-kept) (dissoc steps (ffirst steps)) steps)))))
+
+(defn- run-turn [t {:keys [kind journey request extra session callbacks]}]
+  (case kind
+    :start (engine/start t journey request extra)
+    :resume (engine/resume t session callbacks)
+    :suspended (engine/resume-suspended t session)))
+
+(defn- root-journey
+  "The journey that was asked for, when an inner one is running."
+  [session]
+  (or (:journey (first (:stack session))) (:journey session)))
+
+(defn- answer-journey
+  "Run `turn` and answer it as /authenticate does."
+  [{:keys [tenant sessions history] :as srv} req realm {:keys [session] :as turn}]
   (let [t (store/in-realm @tenant realm)
-        waiting #(let [s (get @sessions %)] (when (= realm (:realm s)) s))
         debug? (= "true" (web/header req "x-sling-debug"))
-        in (web/json-body req)
-        journey (if (= "service" (web/param req "authIndexType"))
-                  (web/param req "authIndexValue")
-                  (or (get-in t [:services :default-journey]) "Login"))
-        suspended-id (web/param req "suspendedId")
-        res (cond
-              suspended-id
-              (if-let [s (waiting (str "suspended:" suspended-id))]
-                (do (swap! sessions dissoc (str "suspended:" suspended-id))
-                    (if (some-> (:expires s) (< (jwt/now)))
-                      {:status :failure :reason "the suspended journey has expired" :session nil}
-                      (engine/resume-suspended t s)))
-                {:status :failure :reason "unknown or used suspendedId" :session nil})
-              (:authId in)
-              (if-let [s (waiting (:authId in))]
-                (engine/resume t s (:callbacks in))
-                {:status :failure :reason "unknown or expired authId" :session nil})
-              :else
-              (engine/start t journey {:headers (:headers req) :parameters (:query req) :cookies (web/cookies req)
-                                       :existing (existing-session srv req realm)}))
+        step (next-step! history)
+        run (or (:run session) step)
+        res (run-turn t turn)
+        res (cond-> res (:session res) (update :session assoc :run run :step step))
+        trace (vec (drop (count (:trace session)) (get-in res [:session :trace])))
+        journey (or (some-> (:session res) root-journey) (:journey turn))
+        failed (when (= :failure (:status res)) (peek trace))
         dbg (when debug? {:_sling {:reason (:reason res) :trace (get-in res [:session :trace])
                                         :sessionProperties (get-in res [:session :props])}})]
-    (when (and (:authId in) (waiting (:authId in)) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
-    (case (:status res)
+    (keep-step! history {:step step :run run :realm realm :journey journey :turn turn
+                         :status (:status res) :reason (:reason res) :trace trace})
+    (log/event (:services t) "step"
+               (cond-> {:step step :run run :realm realm :journey journey :status (:status res)}
+                 failed (assoc :node (:node failed)
+                               :outcomes (vec (sort (map name (keys (get-in t [:trees (:journey failed) :nodes
+                                                                               (keyword (:id failed)) :connections])))))))
+               (str step " of run " run ":") journey (name (:status res)))
+    (assoc
+     (case (:status res)
       :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id]))
                             (assoc (:session res) :realm realm
                                    :expires (some-> (get-in res [:suspend :minutes]) (* 60) (+ (jwt/now)))))
@@ -238,7 +259,63 @@
                            [:headers "Set-Cookie"] (into [cookie] (map #(set-cookie req %) (get-in res [:session :cookies])))))
       (web/json 401 (merge {:code 401 :reason "Unauthorized" :message "Login failure"}
                            (when-let [url (get-in res [:session :failure-url])] {:detail {:failureUrl url}})
-                           dbg)))))
+                           dbg)))
+     ::turn-status (:status res))))
+
+(defn- refuse-turn [req reason]
+  (web/json 401 (merge {:code 401 :reason "Unauthorized" :message "Login failure"}
+                       (when (= "true" (web/header req "x-sling-debug")) {:_sling {:reason reason}}))))
+
+(defn- authenticate [{:keys [tenant sessions] :as srv} req realm]
+  (let [t (store/in-realm @tenant realm)
+        waiting #(let [s (get @sessions %)] (when (= realm (:realm s)) s))
+        in (web/json-body req)
+        suspended-id (web/param req "suspendedId")
+        res (cond
+              suspended-id
+              (if-let [s (waiting (str "suspended:" suspended-id))]
+                (do (swap! sessions dissoc (str "suspended:" suspended-id))
+                    (if (some-> (:expires s) (< (jwt/now)))
+                      (refuse-turn req "the suspended journey has expired")
+                      (answer-journey srv req realm {:kind :suspended :session s})))
+                (refuse-turn req "unknown or used suspendedId"))
+              (:authId in)
+              (if-let [s (waiting (:authId in))]
+                (answer-journey srv req realm {:kind :resume :session s :callbacks (:callbacks in)})
+                (refuse-turn req "unknown or expired authId"))
+              :else
+              (answer-journey srv req realm
+                              {:kind :start
+                               :journey (if (= "service" (web/param req "authIndexType"))
+                                          (web/param req "authIndexValue")
+                                          (or (get-in t [:services :default-journey]) "Login"))
+                               :request {:headers (:headers req) :parameters (:query req) :cookies (web/cookies req)
+                                         :existing (existing-session srv req realm)}}))]
+    ;; an authId is good until its journey ends
+    (when (and (:authId in) (waiting (:authId in)) (not= :callbacks (::turn-status res)))
+      (swap! sessions dissoc (:authId in)))
+    res))
+
+(defn retry
+  "Run step `n` again from the state it started with: `shared` ({name value}) is merged into the
+  journey's state first, `force` is an outcome the node the step ended at takes without running."
+  [{:keys [history] :as srv} req n {:keys [shared force]}]
+  (if-let [{:keys [turn realm trace]} (get-in @history [:steps n])]
+    (let [node (:id (peek trace))
+          force (when (and force node) {node force})
+          turn (if (= :start (:kind turn))
+                 (assoc turn :extra (cond-> {} shared (assoc :shared shared) force (assoc :forced force)))
+                 (update turn :session #(cond-> (update % :shared merge shared) force (assoc :forced force))))]
+      (answer-journey srv req realm turn))
+    (web/error 404 "that step is not kept any more")))
+
+(defn sign-in
+  "A session for `username`, as if a journey had just let them in."
+  [{:keys [idm] :as srv} realm username]
+  (if (idm/find-by idm (str realm "_user") :userName username)
+    (let [[id cookie] (sso-from srv realm {:shared {"username" username}})]
+      (assoc-in (web/json 200 {:tokenId id}) [:headers "Set-Cookie"] [cookie]))
+    (web/error 404 (str "no user " username " in " realm))))
 
 (defn- update-files!
   "Writes happen inside: one at a time, never twice."
@@ -475,10 +552,11 @@
   (doseq [[name {:keys [password attrs realm]}] (:users services)
           :let [realm (or realm default-realm)
                 type (str realm "_user")
-                id (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8")))]]
+                old (idm/find-by store type :userName name)
+                id (or (:_id old) (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8"))))]]
     (idm/create! store type
                  (merge {:accountStatus "active"}
-                        (idm/read-obj store type id)
+                        old
                         {:_id id :userName name :password password}
                         (update-vals (update-keys attrs keyword) #(if (and (sequential? %) (= 1 (count %))) (first %) %))
                         (get-in services [:managed name])))))
@@ -623,8 +701,8 @@
                       (into {} (for [r (keys (:realms t))] [r (atom (frodo/provenance frodo r))])))
              :sessions (atom {}) :sso (atom {}) :tokens (atom {}) :codes (atom {}) :idm idm
              :key (jwt/new-key) :dir (when-not (or frodo fr-config) dir) :realm default-realm :opts opts
-             :source source :runtime runtime}
-        srv (assoc srv :change (partial change! srv))
+             :source source :runtime runtime :history (atom {:n 0})}
+        srv (assoc srv :change (partial change! srv) :retry (partial retry srv) :sign-in (partial sign-in srv))
         requests (atom 0)
         ;; one thread per request: a script may call the tenant while the tenant runs it
         executor (Executors/newCachedThreadPool)]
@@ -632,8 +710,7 @@
                                (handle [_ ex]
                                  (let [started (System/nanoTime)
                                        req (->request ex)
-                                       ;; the page's own requests are not news
-                                       quiet? (ui/path? (:path req))]
+                                       quiet? (ui/quiet? (:path req))]
                                    (binding [log/*request* (when-not quiet? (swap! requests inc))]
                                      (let [res (try (with-cors srv req #(handle srv req))
                                                     (catch Throwable e
@@ -654,7 +731,7 @@
   (.stop ^HttpServer server 0)
   (.shutdown ^ExecutorService executor))
 
-(defn- cli-opts
+(defn cli-opts
   "--port 8080 --bind 127.0.0.1 --dir tenant --frodo <export> --fr-config <folder> --services <edn> --modules oauth,idm --realm alpha,bravo
   --token-format jwt|opaque --public-url <url> --cookie-name <name> --cors-origins <o1,o2> --write true
   --debug <port, 0 = no debugger> --overrides <edn>; bare args are port then dir."

@@ -1,6 +1,8 @@
 {:tasks
  {serve     {:doc "Start the fake tenant: bb serve [port] [tenant-dir] | --frodo <export> | --fr-config <env folder> --services <edn> --realm alpha,bravo --bind 0.0.0.0 --public-url <url> --modules oauth,idm,am,esv,journeys --token-format jwt|opaque --debug <port, 0 = off> --overrides <edn>. Page at /sling/ui, script debugger on 9229, nREPL"
              :task (apply shell "clojure" "-M:icf" "-m" "sling.server" *command-line-args*)}
+  replay    {:doc "Run the sign-ins saved from the debug page (local/tests) again: bb replay --fr-config <env folder> --services <edn>"
+             :task (System/exit (:exit (apply shell {:continue true} "clojure" "-M:icf" "-m" "sling.replay" *command-line-args*)))}
   demo      {:doc "The fr-config test folder in the browser: bb demo [address] [port]"
              :task (let [[address port] *command-line-args*
                          address (or address "127.0.0.1")
