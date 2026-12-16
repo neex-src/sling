@@ -58,6 +58,30 @@ The folder is the one that holds `realms/`. It is only read, never written.
 
 4. Open `http://localhost:8080/am/XUI/?realm=/alpha&authIndexType=service&authIndexValue=<journey>`.
 
+## The debug page
+
+`http://localhost:8080/sling/ui`, while `bb serve` runs.
+
+- **Runs**: what each request did, live. Filter it, click a line to open it, double click a value
+  that was missing to set it.
+- **Values**: double click an ESV to change it. No restart.
+- **Calls**: per start of a URL: call the real service, refuse, send it to another address, or give
+  a fake answer. "keep this answer" on a seen call turns it into the fake.
+- **Mail**: the codes and links the journeys sent.
+- **Check**: the `bb coverage` lists.
+
+Changes go to `local/overrides.edn`, which git ignores. A saved script or config file is picked up
+by itself. A change to the code needs a restart.
+
+## Breakpoints
+
+`bb serve` opens a JavaScript debugger on port 9229. In IntelliJ IDEA Ultimate: Run > Edit
+Configurations > + > Attach to Node.js/Chrome, port 9229, then Debug. Open a script's `.js` file
+from the config folder, click in the margin, sign in. `--debug <port>` picks another port,
+`--debug 0` turns it off.
+
+For a REPL, connect to the nREPL port printed at start and `(require '[sling.dev :refer :all])`.
+
 ## A browser app with a dev proxy
 
 If the app's dev server sends `/am` to a mock server, point those proxy entries at
@@ -74,7 +98,8 @@ there and use that as `--public-url`.
     bb serve --fr-config <env folder> # a fr-config-manager folder
     bb serve --frodo <export-dir>     # a Frodo export of a real tenant
 
-More options: `--services <edn>`, `--realm alpha,bravo`, `--modules oauth,idm` (only some parts),
+More options: `--services <edn>`, `--overrides <edn>`, `--debug <port>`, `--realm alpha,bravo`,
+`--modules oauth,idm` (only some parts),
 `--bind 0.0.0.0 --public-url <url>` (for containers), `--token-format jwt|opaque`,
 `--write true` (changes go back into the Frodo export files).
 
@@ -104,6 +129,9 @@ A call into a part that is off answers 404 with the name of the part. `X-Sling-D
 ## What it does on your machine
 
 - Listens on 127.0.0.1 (unless you pass `--bind`).
+- `bb serve` also opens the script debugger (port 9229) and an nREPL (a free port, written to
+  `.nrepl-port`), both on 127.0.0.1 only. Either one lets a program on your machine run code in it.
+- The debug page shows secrets and changes values. It answers only this machine, as localhost.
 - Reads the tenant from `tenant/`, a fr-config-manager folder or a Frodo export. With `tenant/`,
   journeys, nodes and scripts changed through the API are written back, so `git diff` shows them.
   Other changes stay in memory.
