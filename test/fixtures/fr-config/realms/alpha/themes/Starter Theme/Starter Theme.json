@@ -1,0 +1,9 @@
+{
+  "_id": "starter",
+  "name": "Starter Theme",
+  "isDefault": true,
+  "primaryColor": "#324054",
+  "linkedTrees": [
+    "Login"
+  ]
+}

@@ -126,7 +126,7 @@
     (is (= "Sign in" (get-in (config "uilocale/en") [:login :login :title])))
     (is (= "http://app.example.test/callback"
            (first (get-in t [:realms "alpha" :clients "orders-service" :coreOAuth2ClientConfig :redirectionUris]))))
-    (is (= {:skipped ["realms/*/services"] :missing ["ESV_TENANT_URL"]} (:load-notes t))))
+    (is (= {:skipped [] :missing ["ESV_TENANT_URL"]} (:load-notes t))))
   (testing "a managed object's script file runs"
     (call "PUT" "/openidm/managed/alpha_user/u1" :headers (assoc bearer "If-None-Match" "*")
           :body {:userName "uma"})
@@ -315,3 +315,23 @@
     (is (str/includes? page "button{background:#123456"))
     (is (str/includes? page "<img src=\"https://shop.example.test/logo.png\""))
     (is (not (str/includes? page "</style><script>")))))
+
+(deftest the-realms-services-are-obeyed
+  (testing "the theme the config manager wrote"
+    (is (str/includes? (:body (call "GET" "/am/XUI/?realm=/alpha&authIndexValue=Login")) "button{background:#324054")))
+  (testing "where a sign-in may go on to"
+    (let [checked #(get-in (call "POST" "/am/json/realms/root/realms/alpha/users?_action=validateGoto" :body {:goto %})
+                           [:body :successURL])]
+      (is (= "http://app.example.test/shop?a=1" (checked "http://app.example.test/shop?a=1")))
+      (is (= "/am/oauth2/authorize?x=1" (checked "/am/oauth2/authorize?x=1")))
+      (is (= "/enduser/?realm=/alpha" (checked "http://evil.example.test/")))
+      (is (= "/enduser/?realm=/alpha" (checked "//evil.example.test/")))))
+  (testing "lifetimes of tokens and sessions"
+    (swap! (:tenant *srv*) assoc-in [:realms "alpha" :oauth2 :coreOAuth2Config :accessTokenLifetime] 77)
+    (is (= 77 (get-in (token "alpha" "orders-service" "orders-secret") [:body :expires_in])))
+    (let [id (get-in (login "alpha" "ana" "ana-pw") [:body :tokenId])
+          valid? #(get-in (call "POST" "/am/json/realms/root/realms/alpha/sessions?_action=validate" :body {:tokenId id})
+                          [:body :valid])]
+      (is (true? (valid?)))
+      (swap! (:sso *srv*) update-in [id :auth-time] - (* 121 60))
+      (is (false? (valid?)) "past the two hours of session.json"))))

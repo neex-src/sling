@@ -6,7 +6,9 @@
     realms/<r>/scripts/scripts-config, scripts-content   scripts
     realms/<r>/realm-config/agents                       OAuth2 clients, trusted JWT issuers
     realms/<r>/realm-config/authentication.json          the realm's default journey
-    realms/<r>/services/oauth-oidc.json                  which OAuth2 token and claim scripts run
+    realms/<r>/services/oauth-oidc, session, validation  token scripts and lifetimes, session
+                                                         lifetimes, allowed goto URLs
+    realms/<r>/themes/<name>                             look of the login page
     managed-objects, endpoints, sync/mappings, email-templates   with their script and text files
     esvs/variables, esvs/secrets                         ESVs
     realms/<r>/password-policy, access-config, cors      enforced (sling.policy, .access)
@@ -131,6 +133,14 @@
                  :let [a (resolve-esvs ctx (json/parse-string (fill (slurp f) ctx false) true))]]
              [(:_id a) a])))
 
+(def ^:private read-services ["oauth-oidc" "session" "validation"])
+
+(defn- service
+  "The config of one AM service of the realm, or nil."
+  [dir name ctx]
+  (let [f (io/file dir "services" (str name ".json"))]
+    (when (.isFile f) (resolve-esvs ctx (read-json f)))))
+
 (defn- realm-part [dir ctx]
   (let [journeys (subdirs (io/file dir "journeys"))
         trees (into {} (for [j journeys, f (json-files j), :let [t (config ctx f)]] [(:_id t) t]))
@@ -147,8 +157,9 @@
                          [(:_id m) {:meta (dissoc m :script) :source (if (some-> src .isFile) (slurp src) "")}]))
      :clients (agents dir "OAuth2Client" ctx)
      :trusted-issuers (agents dir "TrustedJwtIssuer" ctx)
-     :oauth2 (let [f (io/file dir "services" "oauth-oidc.json")]
-               (when (.isFile f) (resolve-esvs ctx (read-json f))))
+     :oauth2 (service dir "oauth-oidc" ctx)
+     :session-service (service dir "session" ctx)
+     :validation-service (service dir "validation" ctx)
      :default-journey (when (.isFile auth)
                         (let [j (get-in (read-json auth) [:core :orgConfig])] (when (trees j) j)))}))
 
@@ -163,14 +174,15 @@
         (remove #(str/includes? % "/") config-folders)))
 
 (defn- other-services
-  "Whether the realm has service configs besides the OAuth2 provider, the only one read."
+  "Whether the realm has service configs that are not read."
   [realm-dir]
-  (some #(not= "oauth-oidc.json" (.getName ^File %)) (json-files (io/file realm-dir "services"))))
+  (let [read (set (map #(str % ".json") read-services))]
+    (some #(not (read (.getName ^File %))) (json-files (io/file realm-dir "services")))))
 
 (defn- skipped [root realm-dir]
   (vec (concat (for [d (subdirs root) :let [n (.getName ^File d)] :when (not (read-folders n))] n)
                (for [d (subdirs realm-dir) :let [n (.getName ^File d)]
-                     :when (not (#{"journeys" "scripts" "realm-config" "password-policy"} n))
+                     :when (not (#{"journeys" "scripts" "realm-config" "password-policy" "themes"} n))
                      :when (or (not= n "services") (other-services realm-dir))]
                  (str "realms/*/" n)))))
 
@@ -197,6 +209,7 @@
                                    :let [c (config ctx f)]
                                    :when (:_id c)]
                                [(:_id c) c]))
+         themes (vec (for [d (subdirs (io/file realm-dir "themes")), f (json-files d)] (config ctx f)))
          esv-meta (into {} (for [f (json-files (io/file root "esvs/variables"))
                                  :let [m (read-json f)]]
                              [(:_id m) (select-keys m [:description :expressionType])]))
@@ -208,6 +221,8 @@
              :mappings mappings
              :email-templates templates
              :cors (let [f (io/file root "cors" "cors-config.json")] (when (.isFile f) (config ctx f)))
-             :idm-config (merge idm-config (into {} (for [[n t] templates] [(str "emailTemplate/" n) t])))
+             :idm-config (cond-> (merge idm-config (into {} (for [[n t] templates] [(str "emailTemplate/" n) t])))
+                           ;; the config manager splits ui/themerealm into a folder per theme
+                           (seq themes) (assoc "ui/themerealm" {:_id "ui/themerealm" :realm {(keyword realm) themes}}))
              :services {:esv variables :secrets secrets :esv-meta esv-meta}
              :load-notes {:skipped (skipped root realm-dir) :missing (vec (sort @missing))}}))))
