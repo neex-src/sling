@@ -6,13 +6,13 @@
 // and fails the script by name when it is used.
 (function (ng) {
   var globalObject = globalThis;
-  var o = ng.internals, out = o.out, input = o.input, list = o.list;
+  var o = ng.internals, out = o.out, input = o.input, list = o.list, javaish = o.javaish;
   var has = function (m, k) { return Object.prototype.hasOwnProperty.call(m, k); };
 
   var plain = function (v) { return v && typeof v.toJSON === "function" ? v.toJSON() : v; };
   var javaMap = function (m, sink) {
     var self = {
-      get: function (k) { return has(m, k) ? m[k] : null; },
+      get: function (k) { return has(m, k) ? javaish(m[k]) : null; },
       put: function (k, v) { m[k] = v; sink[k] = v; return null; },
       containsKey: function (k) { return has(m, k); },
       remove: function (k) { var v = m[k]; delete m[k]; sink[k] = null; return v; },
@@ -55,6 +55,7 @@
       toString: function () { return typeof v === "string" ? v : JSON.stringify(v); },
       toJSON: function () { return v; },
       put: function (k, x) { v[k] = x; return j; },
+      remove: function (k) { if (Array.isArray(v)) v.splice(k, 1); else if (v !== null && typeof v === "object") delete v[k]; },
       add: function (x) { v.push(x); return j; },
       keys: function () { return list(Object.keys(v)); },
       size: function () { return Object.keys(v).length; }
@@ -64,13 +65,13 @@
   var ngState = ng.bindings.nodeState;
   var nodeState = {
     get: function (k) { return jsonValue(ngState.get(k)); },
-    getObject: function (k) { return jsonValue(ngState.get(k)); },
+    getObject: function (k) { return jsonValue(ngState.getObject(k)); },
     isDefined: function (k) { return ngState.isDefined(k); },
     keys: function () { return ngState.keys(); },
     putShared: function (k, v) { ngState.putShared(k, v); return nodeState; },
     putTransient: function (k, v) { ngState.putTransient(k, v); return nodeState; },
-    mergeShared: function (m) { Object.keys(m).forEach(function (k) { ngState.putShared(k, m[k]); }); return nodeState; },
-    mergeTransient: function (m) { Object.keys(m).forEach(function (k) { ngState.putTransient(k, m[k]); }); return nodeState; }
+    mergeShared: function (m) { ngState.mergeShared(plain(m)); return nodeState; },
+    mergeTransient: function (m) { ngState.mergeTransient(plain(m)); return nodeState; }
   };
 
   // ---- Java classes ---------------------------------------------------------------------------
@@ -169,18 +170,7 @@
 
   // ---- collections ----------------------------------------------------------------------------
   var arrayList = function (from) {
-    var a = list(from && from.length !== undefined ? Array.prototype.slice.call(from) : []);
-    a.add = function (x, y) { if (arguments.length === 2) a.splice(x, 0, y); else a.push(x); return true; };
-    a.addAll = function (other) { Array.prototype.push.apply(a, other); return true; };
-    a.set = function (i, x) { var old = a[i]; a[i] = x; return old; };
-    a.remove = function (x) {
-      var i = typeof x === "number" ? x : a.indexOf(x);
-      if (i < 0 || i >= a.length) return false;
-      var gone = a.splice(i, 1)[0];
-      return typeof x === "number" ? gone : true;
-    };
-    a.clear = function () { a.length = 0; };
-    return a;
+    return list(from && from.length !== undefined ? Array.prototype.slice.call(from) : []);
   };
   var hashMap = function (from) {
     var m = javaMap({}, {});

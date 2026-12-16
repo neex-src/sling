@@ -5,30 +5,99 @@
   var input = JSON.parse(inputJson);
   var call = function (op, args) {
     var r = host(op, JSON.stringify(args === undefined ? null : args));
-    return r === null || r === undefined ? null : JSON.parse(r);
+    return r === null || r === undefined ? null : javaish(JSON.parse(r));
   };
-  // Java lists/sets in the real engine answer .get(i), .size(), .contains(x) and indexing.
+  var has = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+  // From Java a script gets maps and lists that also read like objects and arrays. Plain values get
+  // the Java methods through their prototype: keys and JSON do not show them, and a data key of the
+  // same name wins.
+  var hidden = function (base, methods) {
+    var p = Object.create(base);
+    Object.keys(methods).forEach(function (k) { Object.defineProperty(p, k, { value: methods[k], writable: true, configurable: true }); });
+    return p;
+  };
+  var listProto = hidden(Array.prototype, {
+    get: function (i) { return this[i]; },
+    size: function () { return this.length; },
+    isEmpty: function () { return this.length === 0; },
+    contains: function (x) { return this.indexOf(x) !== -1; },
+    toArray: function () { return this.slice(); },
+    iterator: function () { var a = this, i = 0; return { hasNext: function () { return i < a.length; }, next: function () { return a[i++]; } }; },
+    add: function (x, y) { if (arguments.length === 2) this.splice(x, 0, y); else this.push(x); return true; },
+    addAll: function (other) { Array.prototype.push.apply(this, other); return true; },
+    set: function (i, x) { var old = this[i]; this[i] = x; return old; },
+    remove: function (x) {
+      var i = typeof x === "number" ? x : this.indexOf(x);
+      if (i < 0 || i >= this.length) return false;
+      var gone = this.splice(i, 1)[0];
+      return typeof x === "number" ? gone : true;
+    },
+    clear: function () { this.length = 0; }
+  });
   var list = function (a) {
     if (a === null || a === undefined) return null;
-    a.get = function (i) { return a[i]; };
-    a.size = function () { return a.length; };
-    a.contains = function (x) { return a.indexOf(x) !== -1; };
-    a.isEmpty = function () { return a.length === 0; };
-    a.toArray = function () { return a.slice(); };
-    a.iterator = function () { var i = 0; return { hasNext: function () { return i < a.length; }, next: function () { return a[i++]; } }; };
+    Object.setPrototypeOf(a, listProto);
     return a;
   };
+  var mapProto = hidden(Object.prototype, {
+    get: function (k) { return has(this, k) ? this[k] : null; },
+    put: function (k, v) { var old = has(this, k) ? this[k] : null; this[k] = v; return old; },
+    remove: function (k) { var old = has(this, k) ? this[k] : null; delete this[k]; return old; },
+    containsKey: function (k) { return has(this, k); },
+    getOrDefault: function (k, d) { return has(this, k) ? this[k] : d; },
+    putAll: function (other) { var m = this; Object.keys(other).forEach(function (k) { m[k] = other[k]; }); },
+    keySet: function () { return list(Object.keys(this)); },
+    values: function () { var m = this; return list(Object.keys(m).map(function (k) { return m[k]; })); },
+    entrySet: function () {
+      var m = this;
+      return list(Object.keys(m).map(function (k) { return { getKey: function () { return k; }, getValue: function () { return m[k]; } }; }));
+    },
+    size: function () { return Object.keys(this).length; },
+    isEmpty: function () { return Object.keys(this).length === 0; },
+    clear: function () { var m = this; Object.keys(m).forEach(function (k) { delete m[k]; }); }
+  });
+  var javaish = function (v) {
+    if (v === null || typeof v !== "object") return v;
+    var proto = Object.getPrototypeOf(v);
+    if (Array.isArray(v)) { list(v).forEach(javaish); }
+    else if (proto === Object.prototype || proto === mapProto) {
+      Object.setPrototypeOf(v, mapProto);
+      Object.keys(v).forEach(function (k) { javaish(v[k]); });
+    }
+    return v;
+  };
   var shared = input.shared, transient = input.transient;
-  var has = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
   var out = { callbacks: [], action: null, shared: {}, transient: {}, logs: [] };
 
+  var isMap = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
+  // as documented: a merged key is replaced whichever state held it; objectAttributes merges key by key
+  var merging = function (state, other, put, putOther) {
+    return function (m) {
+      Object.keys(m).forEach(function (k) {
+        var nested = k === "objectAttributes" && isMap(m[k]);
+        if (nested && isMap(other[k])) {
+          var rest = Object.assign({}, other[k]);
+          Object.keys(m[k]).forEach(function (a) { delete rest[a]; });
+          putOther(k, rest);
+        } else if (!nested && has(other, k)) putOther(k, null);
+        put(k, nested ? Object.assign({}, state[k], m[k]) : m[k]);
+      });
+      return nodeState;
+    };
+  };
   var nodeState = {
-    get: function (k) { return has(transient, k) ? transient[k] : has(shared, k) ? shared[k] : null; },
-    getObject: function (k) { return nodeState.get(k); },
+    // a removed transient value stays behind as null and must not hide the shared one
+    get: function (k) { return javaish(has(transient, k) && transient[k] !== null ? transient[k] : has(shared, k) ? shared[k] : null); },
+    // unlike get, a map is put together from both states
+    getObject: function (k) {
+      return isMap(shared[k]) && isMap(transient[k]) ? javaish(Object.assign({}, shared[k], transient[k])) : nodeState.get(k);
+    },
     isDefined: function (k) { return has(transient, k) || has(shared, k); },
     keys: function () { return list(Object.keys(shared).concat(Object.keys(transient))); },
     putShared: function (k, v) { shared[k] = v; out.shared[k] = v; return nodeState; },
-    putTransient: function (k, v) { transient[k] = v; out.transient[k] = v; return nodeState; }
+    putTransient: function (k, v) { transient[k] = v; out.transient[k] = v; return nodeState; },
+    mergeShared: function (m) { return merging(shared, transient, nodeState.putShared, nodeState.putTransient)(m); },
+    mergeTransient: function (m) { return merging(transient, shared, nodeState.putTransient, nodeState.putShared)(m); }
   };
 
   var builder = function (outcome) {
@@ -119,7 +188,7 @@
     getHiddenValueCallbacks: function () {
       var m = {};
       input.callbacks.forEach(function (c) { if (c.type === "HiddenValueCallback") m[c.id] = c.value; });
-      return m;
+      return javaish(m);
     }
   };
 
@@ -147,7 +216,7 @@
     return {
       status: r.status, ok: r.status >= 200 && r.status < 300, statusText: r.statusText || "", headers: r.headers || {},
       text: function () { return r.body; },
-      json: function () { return JSON.parse(r.body); }
+      json: function () { return javaish(JSON.parse(r.body)); }
     };
   };
   var httpClient = {
@@ -250,7 +319,7 @@
     },
     result: function () { return JSON.stringify(out); },
     // for the legacy (1.0) layer in legacy.js, which writes to the same state
-    internals: { out: out, call: call, list: list, input: input, want: want, builder: builder, response: response,
+    internals: { out: out, call: call, list: list, javaish: javaish, input: input, want: want, builder: builder, response: response,
                  utf8: utf8, fromUtf8: fromUtf8, uuid: uuid }
   };
 })

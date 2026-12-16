@@ -10,7 +10,7 @@
 (def role-check-src (slurp "tenant/alpha/scripts/network-role-check.js"))
 (def otp-check-src (slurp "tenant/alpha/scripts/otp-check.js"))
 
-(defn- run [src in & [svc]] (script/run-script src in (or svc services)))
+(defn- run [src in & [svc opts]] (script/run-script src in (or svc services) (or opts {})))
 
 (deftest network-role-check
   (let [staff {:shared {"username" "alice"} :request {:headers {"x-forwarded-for" ["10.0.4.7"]}}}]
@@ -231,3 +231,31 @@
                 "action.goTo('ok');")
            {} {:secrets {"esv.k" "s3"}})]
     (is (= {"out" "ana gold h\u00e9 s3 36" "bad" "yes"} (:shared r)) (:error r))))
+
+(deftest state-and-results-are-java-maps-and-lists
+  (let [state {:shared {"objectAttributes" {"mail" "a@example.test" "code" "x" "values" ["1" "2"]}}
+               :transient {"objectAttributes" {"sn" "Ta"}}}]
+    (testing "next generation: get hands out a map to change, getObject puts the states together"
+      (let [r (run (str "var both = nodeState.getObject('objectAttributes');"
+                        "var a = nodeState.get('objectAttributes');"
+                        "nodeState.putShared('read', [both.get('mail'), both.sn, a.get('sn'), a.sn === undefined].join());"
+                        "var mine = nodeState.getObject('nothing') || new Set();"
+                        "var shared = nodeState.getObject('objectAttributes');"
+                        "shared.values.remove('1'); shared.remove('code'); shared.put('size', 3);"
+                        "nodeState.putShared('objectAttributes', shared); action.goTo('true')")
+                   state)]
+        (is (nil? (:error r)))
+        (is (= "a@example.test,Ta,Ta,false" (get-in r [:shared "read"])))
+        (is (= {:mail "a@example.test" :sn "Ta" :values ["2"] :size 3}
+               (get-in r [:shared "objectAttributes"])))))
+    (testing "mergeShared merges objectAttributes key by key and takes them out of transient"
+      (let [r (run "nodeState.mergeShared({objectAttributes: {sn: 'New'}, other: 1}); action.goTo('true')" state)]
+        (is (= {:mail "a@example.test" :code "x" :values ["1" "2"] :sn "New"} (get-in r [:shared "objectAttributes"])))
+        (is (= {} (get-in r [:transient "objectAttributes"])))
+        (is (= 1 (get-in r [:shared "other"])))))
+    (testing "legacy: what sharedState holds is a map too"
+      (let [r (run (str "var a = sharedState.get('objectAttributes'); a.remove('code'); a.get('values').remove(0);"
+                        "nodeState.get('objectAttributes').remove('sn'); outcome = a.containsKey('code') + ' ' + a.size();")
+                   state services {:legacy true})]
+        (is (nil? (:error r)))
+        (is (= "false 2" (:outcome r)))))))
