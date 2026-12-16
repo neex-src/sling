@@ -68,6 +68,7 @@
     getObject: function (k) { return jsonValue(ngState.getObject(k)); },
     isDefined: function (k) { return ngState.isDefined(k); },
     keys: function () { return ngState.keys(); },
+    remove: function (k) { ngState.remove(k); },
     putShared: function (k, v) { ngState.putShared(k, v); return nodeState; },
     putTransient: function (k, v) { ngState.putTransient(k, v); return nodeState; },
     mergeShared: function (m) { ngState.mergeShared(plain(m)); return nodeState; },

@@ -121,6 +121,10 @@
     (case op
       "idRepo.getAttribute" (some-> (idm/find-by idm users :userName (:user args)) (attr (:attr args)))
       "idRepo.exists" (some? (idm/find-by idm users :userName (:user args)))
+      "idRepo.store" (when-let [u (idm/find-by idm users :userName (:user args))]
+                       (idm/replace! idm users (:_id u)
+                                     (merge u (update-vals (:attrs args) #(if (= 1 (count %)) (first %) %))))
+                       nil)
       "openidm.read" (let [[_ type id] (re-matches #"managed/([^/]+)/(.+)" (:path args))
                            type (if (= type "user") users type)]
                        (some-> (idm/find-by idm type :userName id) (idm/public-view nil)))
@@ -242,3 +246,10 @@
   "The Java classes legacy.js stands in for."
   (delay (set (json/parse-string
                (:outcome (run-script "outcome = JSON.stringify(__javaClasses);" {} {} {:legacy true}))))))
+
+(defn missing-methods
+  "Of `calls` (\"nodeState.remove\"), those that are no function among the bindings a script gets."
+  [calls legacy?]
+  (:value (run-script "" {} {} {:legacy legacy?
+                                :return (str (json/generate-string calls)
+                                             ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")})))

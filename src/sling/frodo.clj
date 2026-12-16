@@ -182,6 +182,19 @@
 (defn- unmodelled [source]
   (vec (sort (distinct (remove @script/java-classes (re-seq java-class source))))))
 
+(defn- calls
+  "Dotted calls in `source` on the bindings named in `roots`, leaving out a name the script declares
+  itself."
+  [source roots]
+  (let [own (set (map second (re-seq #"\b(?:var|let|const|function)\s+(\w+)" source)))
+        call (re-pattern (str "(?<![\\w.])((?:" (str/join "|" (remove own roots)) ")(?:\\.[a-zA-Z_]\\w*)+)\\s*\\("))]
+    (vec (sort (distinct (map second (re-seq call source)))))))
+
+(def ^:private script-bindings
+  ["nodeState" "sharedState" "transientState" "callbacksBuilder" "callbacks" "action" "httpClient" "openidm"
+   "idRepository" "systemEnv" "requestHeaders" "requestParameters" "requestCookies" "existingSession" "logger"
+   "secrets" "utils" "jwtAssertion" "jwtValidator"])
+
 (def ^:private legacy-marks
   [[#"\boutcome\s*=" "assigns `outcome` (legacy)"]
    [#"\bsharedState\b" "uses sharedState (legacy)"]
@@ -194,14 +207,18 @@
           libraries (into #{} (keep #(when (= "LIBRARY" (:context (:meta %))) (:name (:meta %))))
                           (vals (:scripts t)))
           no-library (remove libraries (distinct (map second (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" source))))
+          unknown (let [used (calls source script-bindings)]
+                    (when (seq used) (script/missing-methods used (= "1.0" (:evaluatorVersion meta)))))
           bindings (sort (distinct (map second (re-seq #"\b(nodeState|callbacksBuilder|callbacks|action|httpClient|openidm|idRepository|systemEnv|requestHeaders|requestParameters|requestCookies|existingSession|logger|secrets|utils|jwtAssertion|jwtValidator|resumedFromSuspend|cookieName|realm|scriptName|require)\b" source))))]
       {:script (:name meta) :id id :language (:language meta) :evaluatorVersion (:evaluatorVersion meta)
        :bindings (vec bindings)
        :legacy? (= "1.0" (:evaluatorVersion meta))
        :java-classes (vec (sort (distinct (re-seq java-class source))))
-       :runs? (and (= "JAVASCRIPT" (:language meta)) (empty? no-library))
+       :missing-methods (vec unknown)
+       :runs? (and (= "JAVASCRIPT" (:language meta)) (empty? no-library) (empty? unknown))
        :why (vec (concat (when (not= "JAVASCRIPT" (:language meta)) [(str "language " (:language meta))])
                          (for [l no-library] (str "library " (pr-str l) " is not in the export"))
+                         (for [m unknown] (str "method " m))
                          legacy))})
     {:id id :runs? false :why ["script not in the export"]}))
 
@@ -246,6 +263,9 @@
     (when-let [missing (seq (sort (distinct (remove @script/java-classes (mapcat :java-classes scripts)))))]
       (println "Java classes named by scripts and not modelled (a script fails when it uses one):")
       (doseq [c missing] (println (str "  " c))))
+    (when-let [needs (seq (frequencies (mapcat :missing-methods scripts)))]
+      (println "methods scripts call that are not modelled, by number of scripts:")
+      (doseq [[m n] (sort-by (juxt (comp - val) key) needs)] (println (format "  %3d  %s" n m))))
     (println "decision scripts:" (count scripts) "-" (count (filter :runs? scripts)) "run here,"
              (count (remove :runs? scripts)) "do not (" (str/join ", " (distinct (mapcat :why (remove :runs? scripts)))) ")")))
 
@@ -278,7 +298,9 @@
                               (for [[_ m] (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" src)
                                     :when (not (idmscript/built-in m))]
                                 (str "require " m))
-                              (for [c (unmodelled src)] (str "Java " c))))]
+                              (for [c (unmodelled src)] (str "Java " c))
+                              (let [used (calls src ["openidm" "logger" "identityServer"])]
+                                (when (seq used) (map #(str "method " %) (idmscript/missing-methods used))))))]
     {:what what :runs? (empty? why) :why (vec why)}))
 
 (defn idm-coverage [t]

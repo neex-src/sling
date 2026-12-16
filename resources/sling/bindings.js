@@ -66,7 +66,9 @@
     }
     return v;
   };
-  var shared = input.shared, transient = input.transient;
+  // a removed key comes back from the journey as null: it is gone
+  var present = function (m) { Object.keys(m).forEach(function (k) { if (m[k] === null) delete m[k]; }); return m; };
+  var shared = present(input.shared), transient = present(input.transient);
   var out = { callbacks: [], action: null, shared: {}, transient: {}, logs: [] };
 
   var isMap = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
@@ -94,6 +96,8 @@
     },
     isDefined: function (k) { return has(transient, k) || has(shared, k); },
     keys: function () { return list(Object.keys(shared).concat(Object.keys(transient))); },
+    // from all states, as NodeState.remove does
+    remove: function (k) { delete shared[k]; delete transient[k]; out.shared[k] = null; out.transient[k] = null; },
     putShared: function (k, v) { shared[k] = v; out.shared[k] = v; return nodeState; },
     putTransient: function (k, v) { transient[k] = v; out.transient[k] = v; return nodeState; },
     mergeShared: function (m) { return merging(shared, transient, nodeState.putShared, nodeState.putTransient)(m); },
@@ -203,11 +207,16 @@
     getAttribute: function (user, attr) { return list(call("idRepo.getAttribute", { user: user, attr: attr })); },
     getIdentity: function (user) {
       var exists = call("idRepo.exists", { user: user });
+      var changed = {};
+      var values = function (attr) { return has(changed, attr) ? changed[attr] : call("idRepo.getAttribute", { user: user, attr: attr }) || []; };
       return {
         exists: function () { return exists; },
         getName: function () { return user; },
         getUniversalId: function () { return user; },
-        getAttributeValues: function (attr) { return list(call("idRepo.getAttribute", { user: user, attr: attr }) || []); }
+        getAttributeValues: function (attr) { return list(values(attr).slice()); },
+        setAttribute: function (attr, v) { changed[attr] = [].concat(v); },
+        addAttribute: function (attr, v) { changed[attr] = values(attr).concat(v); },
+        store: function () { call("idRepo.store", { user: user, attrs: changed }); }
       };
     }
   };
@@ -239,9 +248,12 @@
   };
   var systemEnv = { getProperty: function (k) { return call("env.get", { key: k }); } };
   var logger = {};
-  ["debug", "info", "warn", "warning", "error", "message"].forEach(function (lvl) {
+  ["trace", "debug", "info", "warn", "warning", "error", "message"].forEach(function (lvl) {
     logger[lvl] = function (m) { out.logs.push({ level: lvl, message: String(m) }); };
   });
+  // every level is on, under both the names the platform has
+  ["Trace", "Debug", "Info", "Warn", "Error"].forEach(function (lvl) { logger["is" + lvl + "Enabled"] = function () { return true; }; });
+  ["message", "warning", "error"].forEach(function (lvl) { logger[lvl + "Enabled"] = function () { return true; }; });
   var existingSession = {
     get: function (k) { return has(input.existingSession, k) ? input.existingSession[k] : null; }
   };

@@ -3,6 +3,7 @@
   (:require [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]
             [sling.engine :as engine]
+            [sling.idmscript :as idmscript]
             [sling.jwt :as jwt]
             [sling.script :as script]))
 
@@ -259,3 +260,30 @@
                    state services {:legacy true})]
         (is (nil? (:error r)))
         (is (= "false 2" (:outcome r)))))))
+
+(deftest remove-takes-a-key-from-every-state
+  (let [state {:shared {"errorMessage" "old" "keep" 1} :transient {"errorMessage" "older"}}
+        src (str "nodeState.remove('errorMessage');"
+                 "nodeState.putShared('seen', String(nodeState.get('errorMessage')) + ' ' + nodeState.isDefined('errorMessage'));"
+                 "action.goTo('true')")]
+    (doseq [opts [{} {:legacy true}]]
+      (let [r (run src state services opts)]
+        (is (nil? (:error r)))
+        (is (= "null false" (get-in r [:shared "seen"])))
+        (is (contains? (:shared r) "errorMessage"))
+        (is (nil? (get-in r [:shared "errorMessage"]))))))
+  (testing "a removed key stays gone in the next node"
+    (is (= "false" (:outcome (run "action.goTo(String(nodeState.isDefined('errorMessage')))" {:shared {"errorMessage" nil}}))))))
+
+(deftest identity-attributes-are-written
+  (let [r (run (str "var me = idRepository.getIdentity('alice'); me.setAttribute('mail', ['n@example.test']);"
+                    "me.addAttribute('mail', 'm@example.test'); nodeState.putShared('mails', me.getAttributeValues('mail').size()); action.goTo('true')")
+               {})]
+    (is (nil? (:error r)))
+    (is (= 2 (get-in r [:shared "mails"])))))
+
+(deftest methods-the-stand-ins-lack-are-named
+  (is (= ["nodeState.nope" "utils.base64.nope"]
+         (script/missing-methods ["nodeState.remove" "nodeState.nope" "logger.debug" "utils.base64.encode" "utils.base64.nope"] false)))
+  (is (= ["sharedState.nope"] (script/missing-methods ["sharedState.get" "sharedState.nope" "action.goTo" "nodeState.remove"] true)))
+  (is (= ["openidm.nope"] (idmscript/missing-methods ["openidm.read" "openidm.nope" "logger.debug" "identityServer.getProperty"]))))

@@ -62,3 +62,10 @@
             (assoc (result v) :error nil)))
         (catch PolyglotException e
           {:error (thrown e) :logs (if @env* (try (vec (:logs (result nil))) (catch Exception _ [])) [])}))))))
+
+(defn missing-methods
+  "Of `calls` (\"openidm.read\"), those that are no function among the bindings an IDM script gets."
+  [calls]
+  (:value (run (str (json/generate-string calls)
+                    ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")
+               {} (fn [_ _] nil) {})))
