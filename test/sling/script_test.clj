@@ -2,6 +2,8 @@
   "The decision scripts on their own: fake state in, outcome and state out. No journey, no server."
   (:require [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]
+            [sling.engine :as engine]
+            [sling.jwt :as jwt]
             [sling.script :as script]))
 
 (def services (edn/read-string (slurp "tenant/services.edn")))
@@ -80,3 +82,80 @@
   (testing "a Java class nobody modelled fails by name"
     (is (re-find #"java.util.concurrent.ConcurrentHashMap is not modelled"
                  (:error (script/run-script "var m = new java.util.concurrent.ConcurrentHashMap(); outcome = 'true';" {} services {:legacy true}))))))
+
+(def ^:private java-imports
+  "An import list with one class nobody stands in for."
+  (str "var fr = JavaImporter(com.sun.identity.authentication.callbacks.HiddenValueCallback, org.example.Unlisted,"
+       " org.forgerock.openam.authentication.callbacks.StringAttributeInputCallback,"
+       " org.forgerock.openam.auth.node.api.Action,"
+       " org.forgerock.openam.authentication.callbacks.ValidatedPasswordCallback); "))
+
+(defn- legacy [src & [in]] (script/run-script src (or in {}) services {:legacy true}))
+
+(deftest java-stand-ins
+  (testing "an import list may name a class nobody stands in for"
+    (is (= "ok" (:outcome (legacy (str java-imports "outcome = 'ok';"))))))
+  (testing "callbacks built in Java go out with their wire output"
+    (let [r (legacy (str java-imports
+                         "with (fr) { action = Action.send(new StringAttributeInputCallback('mail', 'Email', '', true),"
+                         " new ValidatedPasswordCallback('Password', false, {}, false),"
+                         " new HiddenValueCallback('nonce', 'n1')).build(); }"))]
+      (is (= ["StringAttributeInputCallback" "ValidatedCreatePasswordCallback" "HiddenValueCallback"]
+             (map :type (:callbacks r)))
+          (:error r))
+      (is (= {:name "mail" :prompt "Email" :value "" :required true :policies {} :validateOnly false :failedPolicies []}
+             (-> r :callbacks first :args :output)))))
+  (testing "resumed: an attribute callback's name is the attribute, its value what was typed"
+    (is (= "mail=a@b.test" (:outcome (legacy "var c = callbacks.get(0); outcome = c.getName() + '=' + c.getValue();"
+                                             {:callbacks [{:type "StringAttributeInputCallback" :name "mail" :value "a@b.test"}]})))))
+  (testing "`new java.lang.String` gives the text, and its bytes turn back into it"
+    (is (= "héllo 6 true" (:outcome (legacy (str "var s = new java.lang.String('héllo'); var b = s.getBytes('UTF-8');"
+                                                 "outcome = [new java.lang.String(b, 'UTF-8'), b.length, s.equals('héllo')].join(' ');"))))))
+  (testing "a digest and Base64 agree with the JDK"
+    (is (= "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+           (:outcome (legacy (str "var d = java.security.MessageDigest.getInstance('SHA-256');"
+                                  "outcome = org.forgerock.util.encode.Base64.encode(d.digest(new java.lang.String('abc').getBytes('UTF-8')));"))))))
+  (testing "maps and lists land in shared state as data"
+    (let [r (legacy (str "var m = new java.util.HashMap(); m.put('a', 1); var l = new java.util.ArrayList(); l.add('x');"
+                         "nodeState.putShared('m', m); nodeState.putShared('l', l); outcome = nodeState.get('m').get('a').asString();"))]
+      (is (= "1" (:outcome r)) (:error r))
+      (is (= {"m" {:a 1} "l" ["x"]} (:shared r))))))
+
+(deftest signed-jwts
+  (let [secret "0123456789abcdef0123456789abcdef"
+        src (str "var key = new java.lang.String('" secret "').getBytes('UTF-8');"
+                 "var builder = new org.forgerock.secrets.SecretBuilder();"
+                 "builder.secretKey(new javax.crypto.spec.SecretKeySpec(key, 'HmacSHA256')).stableId('k')"
+                 "  .expiresIn(5, java.time.temporal.ChronoUnit.MINUTES, java.time.Clock.systemUTC());"
+                 "var handler = new org.forgerock.json.jose.jws.handlers.SecretHmacSigningHandler(new org.forgerock.secrets.keys.SigningKey(builder));"
+                 "var claims = new org.forgerock.json.jose.jwt.JwtClaimsSet();"
+                 "claims.setSubject('ana'); claims.addAudience('aud'); claims.setClaim('tier', 'gold');"
+                 "claims.setExpirationTime(java.time.Clock.systemUTC().instant().plus(5, java.time.temporal.ChronoUnit.MINUTES));"
+                 "var factory = new org.forgerock.json.jose.builders.JwtBuilderFactory();"
+                 "var token = factory.jws(handler).headers().alg(org.forgerock.json.jose.jws.JwsAlgorithm.HS256).done().claims(claims).build();"
+                 "var read = factory.reconstruct(token, org.forgerock.json.jose.jws.SignedJwt);"
+                 "nodeState.putShared('token', token);"
+                 "outcome = [read.getClaimsSet().getSubject(), read.getClaimsSet().getClaim('tier'), read.verify(handler)].join(',');")
+        r (legacy src)
+        token (get (:shared r) "token")
+        k {:secret (map int (.getBytes secret "UTF-8"))}]
+    (is (= "ana,gold,true" (:outcome r)) (:error r))
+    (is (jwt/jws-ok? token k))
+    (is (not (jwt/jws-ok? token {:secret [1 2 3]})))))
+
+(deftest library-scripts
+  (let [lib (str "exports.Greeter = function (scope) {"
+                 " this.say = function (name) { scope.logger.info(scope.scriptName + ' greets ' + name); return 'hi ' + name; }; };")
+        node (fn [src]
+               (engine/run-node
+                {:type "ScriptedDecisionNode" :config {:script "s" :outcomes ["ok"]} :session {:shared {} :transient {}}
+                 :tenant {:services {}
+                          :scripts {"s" {:meta {:name "main" :evaluatorVersion "2.0" :language "JAVASCRIPT"} :source src}
+                                    "l" {:meta {:name "greet-lib" :context "LIBRARY"} :source lib}}}}))]
+    (testing "require gives a library's exports; the caller hands it `this` for the node's bindings"
+      (let [r (node "var G = require('greet-lib').Greeter; nodeState.putShared('said', new G(this).say('ana')); action.goTo('ok');")]
+        (is (= "ok" (:outcome r)) (:error r))
+        (is (= {"said" "hi ana"} (:shared r)))
+        (is (= "main greets ana" (-> r :logs first :message)))))
+    (testing "a library that is not there fails by name"
+      (is (re-find #"no library script named nope" (:error (node "require('nope'); action.goTo('ok');")))))))

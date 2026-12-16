@@ -148,3 +148,16 @@
               :body {:userName "petra" :givenName "Petra" :sn "Vlad" :mail "petra@members.test" :accountStatus "active"})
         (is (= ["Greta Nagy" "Petra Vlad"] (sql "SELECT full_name FROM employees ORDER BY id")))
         (finally (clean!))))))
+
+(deftest an-endpoint-gets-a-token-with-basic-auth
+  (swap! (:tenant *srv*) assoc-in [:idm-endpoints "tokenFor"]
+         {:type "text/javascript"
+          :source (str "openidm.action('external/rest', 'call', {"
+                       " url: '" (get-in *srv* [:opts :public-url]) "/am/oauth2/realms/root/realms/alpha/access_token',"
+                       " method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},"
+                       " body: 'grant_type=client_credentials',"
+                       " authenticate: {type: 'basic', user: request.additionalParameters.id,"
+                       "                password: request.additionalParameters.secret}});")})
+  (let [get-token #(call "GET" (str "/openidm/endpoint/tokenFor?id=orders-service&secret=" %) :headers bearer)]
+    (is (string? (get-in (get-token "orders-secret") [:body :access_token])))
+    (is (= 401 (:status (get-token "wrong"))))))

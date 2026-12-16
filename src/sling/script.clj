@@ -3,12 +3,14 @@
 
   The bindings (nodeState, action, callbacksBuilder, callbacks, requestHeaders, idRepository,
   httpClient, openidm, systemEnv, logger ...) are written in JS (resources/sling/bindings.js)
-  from the public Ping docs. The only way out of the sandbox is `host`, which answers from the
-  fakes in the `services` map:
+  from the public Ping docs. Legacy scripts add the Java stand-ins of legacy.js. The only way out of
+  the sandbox is `host`: digests, Base64 and JWTs run there, the rest is answered from the fakes in
+  the `services` map:
 
     :users   {name {:password p :attrs {attr [values]}}}   idRepository, DataStoreDecision
     :esv     {key value}                                    systemEnv.getProperty
     :managed {name {...}}                                   openidm.read/query on managed/user
+    :libraries {name source}                                require
     :http    [{:match uri-or-prefix* :method m :response {:status n :body string-or-data}}]   first hit wins
 
   An unmatched httpClient call answers 599 and says so: a missing fake must be loud."
@@ -16,8 +18,11 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [sling.idm :as idm]
+            [sling.jwt :as jwt]
             [sling.outside :as outside])
-  (:import (org.graalvm.polyglot Context Engine Source Value)
+  (:import (java.security MessageDigest)
+           (java.util Base64)
+           (org.graalvm.polyglot Context Engine Source Value)
            (org.graalvm.polyglot.proxy ProxyExecutable)))
 
 (def ^:private engine
@@ -31,6 +36,8 @@
 (defn- http-send [services {:keys [uri options]}]
   (outside/http services {:uri uri :method (:method options) :headers (:headers options)
                           :body (let [b (:body options)] (when (some? b) (if (string? b) b (json/generate-string b))))}))
+
+(defn- signed-bytes ^bytes [v] (byte-array (map unchecked-byte v)))
 
 (defn- eq-filter [filter-str]
   (when-let [[_ field v] (re-matches #"/?(\w+) eq '([^']*)'" (str filter-str))]
@@ -90,6 +97,13 @@
     "idRepo.exists" (contains? (:users services) (:user args))
     "env.get" (or (get-in services [:esv (:key args)]) (get-in services [:secrets (:key args)]))
     "http.send" (http-send services args)
+    "script.library" (get-in services [:libraries (:name args)])
+    "crypto.digest" (vec (.digest (MessageDigest/getInstance (:alg args)) (signed-bytes (:bytes args))))
+    "base64.encode" (.encodeToString (Base64/getEncoder) (signed-bytes (:bytes args)))
+    "base64.decode" (try (vec (.decode (Base64/getDecoder) (str (:text args)))) (catch IllegalArgumentException _ nil))
+    "jwt.sign" (jwt/jws (:header args) (:claims args) (:key args))
+    "jwt.read" (some-> (jwt/decode (:token args)) (select-keys [:header :claims]))
+    "jwt.verify" (jwt/jws-ok? (:token args) (:key args))
     "openidm.read" (let [[_ n] (re-matches #"managed/user/(.+)" (:path args))]
                      (when-let [m (get-in services [:managed n])] (assoc m :_id n)))
     "openidm.query" (openidm-query services args)
@@ -101,9 +115,9 @@
           :callbacks [{:type \"NameCallback\" :value \"x\"}] :existing-session {}}
   Returns {:outcome s|nil :action {...} :callbacks [{:type :args}] :shared {} :transient {} :logs [] :error s|nil}.
   :shared/:transient hold only what the script wrote. With {:legacy true} the script runs with the
-  legacy (1.0) bindings of legacy.js layered on top."
+  legacy (1.0) bindings of legacy.js layered on top; :name is the script's `scriptName`."
   ([source input services] (run-script source input services {}))
-  ([source input services {:keys [legacy]}]
+  ([source input services {:keys [legacy] script-name :name}]
    (let [host (reify ProxyExecutable
                 (execute [_ args]
                   (let [op (.asString ^Value (aget args 0))
@@ -111,7 +125,8 @@
                         r (host-op services op a)]
                     (when (some? r) (json/generate-string r)))))
          in (json/generate-string
-             {:shared (or (:shared input) {}) :transient (or (:transient input) {})
+             {:scriptName (or script-name "") :realm (or (:realm services) "alpha")
+              :shared (or (:shared input) {}) :transient (or (:transient input) {})
               :callbacks (or (:callbacks input) [])
               :existingSession (or (:existing-session input) {})
               :request (merge {:headers {} :parameters {} :cookies {}} (:request input))})]
@@ -145,3 +160,8 @@
            {:outcome nil :callbacks [] :shared {} :transient {}
             :logs (if @env* (try (vec (:logs (result))) (catch Exception _ [])) [])
             :error (str "script error: " (ex-message e))})))))))
+
+(def java-classes
+  "The Java classes legacy.js stands in for."
+  (delay (set (json/parse-string
+               (:outcome (run-script "outcome = JSON.stringify(__javaClasses);" {} {} {:legacy true}))))))

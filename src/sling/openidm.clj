@@ -21,7 +21,7 @@
             [sling.outside :as outside]
             [sling.web :as web])
   (:import (java.security MessageDigest)
-           (java.util UUID)))
+           (java.util Base64 UUID)))
 
 (def ^:private max-depth 12)
 
@@ -310,9 +310,17 @@
 
 ;; ---- actions -------------------------------------------------------------------------------
 
-(defn- external-rest [services {:keys [url method headers body contentType forceWrap]}]
+(defn- authorization [{:keys [type user password token]}]
+  (case type
+    "basic" (str "Basic " (.encodeToString (Base64/getEncoder) (.getBytes (str user ":" password) "UTF-8")))
+    "bearer" (str "Bearer " token)
+    (fail 501 (str "external/rest authenticate type " type " is not modelled"))))
+
+(defn- external-rest [services {:keys [url method headers body contentType forceWrap authenticate]}]
   (let [r (outside/http services {:uri url :method method
-                                  :headers (cond-> (or headers {}) contentType (assoc "Content-Type" contentType))
+                                  :headers (cond-> (or headers {})
+                                             contentType (assoc "Content-Type" contentType)
+                                             authenticate (assoc "Authorization" (authorization authenticate)))
                                   :body (cond (nil? body) nil (string? body) body :else (json/generate-string body))})
         parsed (try (json/parse-string (:body r) true) (catch Exception _ (:body r)))]
     (cond
