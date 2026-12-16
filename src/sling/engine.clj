@@ -56,6 +56,7 @@
          (cond-> {:type (:type spec) :value (when-not output? (some-> cb :input first :value))}
            output? (assoc :output true)
            (= "HiddenValueCallback" (:type spec)) (assoc :id (get-in spec [:args :id]))
+           (get-in spec [:args :output :name]) (assoc :name (get-in spec [:args :output :name]))
            (:child spec) (assoc :child (:child spec))))))
 
 ;; ---- nodes -----------------------------------------------------------------------------------
@@ -87,6 +88,12 @@
                 (get-in tenant [:services :users user]))]
     {:outcome (if (and known (some? pw) (= pw (:password known))) "true" "false")}))
 
+(defn- libraries
+  "The realm's library scripts by name, for `require`."
+  [tenant]
+  (into {} (for [{:keys [meta source]} (vals (:scripts tenant)) :when (= "LIBRARY" (:context meta))]
+             [(:name meta) source])))
+
 (defmethod run-node "ScriptedDecisionNode" [{:keys [tenant session config all-inputs]}]
   (if-let [{:keys [source meta]} (get-in tenant [:scripts (:script config)])]
     (let [r (if (= "GROOVY" (:language meta))
@@ -94,8 +101,8 @@
               (script/run-script source
                                  {:shared (:shared session) :transient (:transient session)
                                   :request (:request session) :callbacks (or all-inputs [])}
-                                 (:services tenant)
-                                 {:legacy (= "1.0" (:evaluatorVersion meta))}))
+                                 (assoc (:services tenant) :libraries (libraries tenant))
+                                 {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta)}))
           _ (doseq [{:keys [level message]} (:logs r)]
               (log/line (:services tenant) "script" (:name meta) level message))
           allowed (set (or (:outcomes config) ["true" "false"]))

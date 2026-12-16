@@ -50,14 +50,52 @@
   var action = { goTo: builder };
 
   var want = function (type, args) { out.callbacks.push({ type: type, args: args }); };
+  // the platform's own callbacks carry their wire output as it is: `ask` takes an answer, `show` does not
+  var ask = function (type, output, start) { want(type, { output: output, "default": start }); };
+  var show = function (type, output) { want(type, { output: output, "output-only": true }); };
+  // (name, prompt, value, required [, failedPolicies]) or (.. required, policies, validateOnly [, failedPolicies])
+  var attribute = function (type, blank) {
+    return function (name, prompt, value, required, a, validateOnly, failed) {
+      var onlyFailed = Array.isArray(a);
+      ask(type, { name: name, prompt: prompt, value: value, required: !!required, policies: onlyFailed ? {} : a || {},
+                  validateOnly: !!validateOnly, failedPolicies: onlyFailed ? a : failed || [] },
+          value === undefined || value === null ? blank : value);
+    };
+  };
   var callbacksBuilder = {
     nameCallback: function (prompt, def) { want("NameCallback", { prompt: prompt, default: def || "" }); },
     passwordCallback: function (prompt, echoOn) { want("PasswordCallback", { prompt: prompt, echoOn: !!echoOn }); },
     textInputCallback: function (prompt, def) { want("TextInputCallback", { prompt: prompt, default: def || "" }); },
     textOutputCallback: function (messageType, message) { want("TextOutputCallback", { messageType: messageType, message: message }); },
-    hiddenValueCallback: function (id, value) { want("HiddenValueCallback", { id: id, value: value }); },
+    hiddenValueCallback: function (id, value) { want("HiddenValueCallback", { id: id, value: value === undefined ? "" : value }); },
     choiceCallback: function (prompt, choices, def, multi) {
       want("ChoiceCallback", { prompt: prompt, choices: Array.prototype.slice.call(choices), defaultChoice: def, multiple: !!multi });
+    },
+    // (prompt, messageType, options[], defaultOption) or (messageType, options[], defaultOption)
+    confirmationCallback: function (a, b, c, d) {
+      want("ConfirmationCallback", typeof a === "string" ? { prompt: a, options: Array.prototype.slice.call(c), defaultOption: d }
+                                                         : { prompt: "", options: Array.prototype.slice.call(b), defaultOption: c });
+    },
+    scriptTextOutputCallback: function (script) { show("ScriptTextOutputCallback", { message: script, messageType: "4" }); },
+    metadataCallback: function (value) { show("MetadataCallback", { data: value }); },
+    redirectCallback: function (url, data, method) {
+      var o = { redirectUrl: url, redirectMethod: method || "GET", trackingCookie: true };
+      if (data) o.redirectData = data;
+      show("RedirectCallback", o);
+    },
+    termsAndConditionsCallback: function (version, terms, createDate) {
+      ask("TermsAndConditionsCallback", { version: version, terms: terms, createDate: createDate }, false);
+    },
+    stringAttributeInputCallback: attribute("StringAttributeInputCallback", ""),
+    numberAttributeInputCallback: attribute("NumberAttributeInputCallback", ""),
+    booleanAttributeInputCallback: attribute("BooleanAttributeInputCallback", false),
+    validatedUsernameCallback: function (prompt, policies, validateOnly, failed) {
+      ask("ValidatedCreateUsernameCallback",
+          { prompt: prompt, policies: policies || {}, validateOnly: !!validateOnly, failedPolicies: failed || [] }, "");
+    },
+    validatedPasswordCallback: function (prompt, echoOn, policies, validateOnly, failed) {
+      ask("ValidatedCreatePasswordCallback",
+          { prompt: prompt, echoOn: !!echoOn, policies: policies || {}, validateOnly: !!validateOnly, failedPolicies: failed || [] }, "");
     }
   };
   var got = function (type) {
@@ -71,6 +109,13 @@
     getChoiceCallbacks: function () {
       return list(got("ChoiceCallback").map(function (v) { return [parseInt(v, 10)]; }));
     },
+    getConfirmationCallbacks: function () { return got("ConfirmationCallback"); },
+    getStringAttributeInputCallbacks: function () { return got("StringAttributeInputCallback"); },
+    getNumberAttributeInputCallbacks: function () { return got("NumberAttributeInputCallback"); },
+    getBooleanAttributeInputCallbacks: function () { return got("BooleanAttributeInputCallback"); },
+    getValidatedUsernameCallbacks: function () { return got("ValidatedCreateUsernameCallback"); },
+    getValidatedPasswordCallbacks: function () { return got("ValidatedCreatePasswordCallback"); },
+    getTermsAndConditionsCallbacks: function () { return got("TermsAndConditionsCallback"); },
     getHiddenValueCallbacks: function () {
       var m = {};
       input.callbacks.forEach(function (c) { if (c.type === "HiddenValueCallback") m[c.id] = c.value; });
@@ -132,12 +177,25 @@
     get: function (k) { return has(input.existingSession, k) ? input.existingSession[k] : null; }
   };
 
+  // library scripts, CommonJS as the platform has it, each loaded once per run
+  var modules = {};
+  var require = function (name) {
+    if (!has(modules, name)) {
+      var source = call("script.library", { name: name });
+      if (source === null) throw new Error("sling: no library script named " + name);
+      var module = modules[name] = { exports: {} };
+      new Function("exports", "module", "require", source)(module.exports, module, require);
+    }
+    return modules[name].exports;
+  };
+
   return {
     bindings: {
       nodeState: nodeState, action: action, callbacksBuilder: callbacksBuilder, callbacks: callbacks,
       requestHeaders: requestHeaders, requestParameters: requestParameters, requestCookies: requestCookies,
       idRepository: idRepository, httpClient: httpClient, openidm: openidm, systemEnv: systemEnv,
-      logger: logger, existingSession: existingSession, resumedFromSuspend: false
+      logger: logger, existingSession: existingSession, resumedFromSuspend: false,
+      require: require, scriptName: input.scriptName, realm: "/" + input.realm
     },
     result: function () { return JSON.stringify(out); },
     // for the legacy (1.0) layer in legacy.js, which writes to the same state

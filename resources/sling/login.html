@@ -55,12 +55,26 @@ function field(c, prompt) {
     s.value = value;
     return s;
   }
-  if (c.type === 'BooleanAttributeInputCallback') return el('input', { type: 'checkbox', checked: value === true });
+  if (c.type === 'BooleanAttributeInputCallback' || c.type === 'TermsAndConditionsCallback') {
+    return el('input', { type: 'checkbox', checked: value === true });
+  }
   const type = c.type.includes('Password') ? 'password' : c.type === 'NumberAttributeInputCallback' ? 'number' : 'text';
   return el('input', { type, value: value ?? '' });
 }
 
+// the real page remembers the step, leaves, and carries on when the browser comes back
+function leave(s, o) {
+  sessionStorage.setItem('sling.away', JSON.stringify(s));
+  if (o.redirectMethod !== 'POST') { location.href = o.redirectUrl; return; }
+  const out = el('form', { method: 'post', action: o.redirectUrl });
+  Object.entries(o.redirectData || {}).forEach(([name, value]) => out.append(el('input', { type: 'hidden', name, value })));
+  document.body.append(out);
+  out.submit();
+}
+
 function render(s) {
+  const away = s.callbacks.find(c => c.type === 'RedirectCallback');
+  if (away) return leave(s, Object.fromEntries(away.output.map(x => [x.name, x.value])));
   state = s;
   f.replaceChildren();
   let choices = false;
@@ -87,9 +101,10 @@ function render(s) {
       choices = true;
       return;
     }
+    if (c.type === 'TermsAndConditionsCallback') f.append(el('pre', { textContent: o.terms }));
     const e = field(c, o);
     e.dataset.i = i;
-    f.append(el('label', {}, o.prompt || c.type, e));
+    f.append(el('label', {}, c.type === 'TermsAndConditionsCallback' ? 'I accept' : o.prompt || c.type, e));
     (o.failedPolicies || []).forEach(p => f.append(el('p', { className: 'msg', textContent: typeof p === 'string' ? p : JSON.stringify(p) })));
   });
   // a suspended journey waits for its mail link: there is nothing to send
@@ -130,5 +145,11 @@ async function signedIn(tokenId) {
                     el('pre', { textContent: JSON.stringify(info.properties, null, 2) }), logout);
 }
 
-authenticate();
+const back = sessionStorage.getItem('sling.away');
+sessionStorage.removeItem('sling.away');
+if (back) {
+  url = am + 'authenticate' + location.search;   // what the other side sent along reaches the journey
+  state = JSON.parse(back);
+}
+authenticate(back ? state : undefined);
 </script>

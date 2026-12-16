@@ -8,8 +8,11 @@
   (:require [cheshire.core :as json]
             [clojure.string :as str])
   (:import (java.math BigInteger)
-           (java.security AlgorithmParameters KeyFactory KeyPairGenerator Signature)
-           (java.security.spec ECGenParameterSpec ECParameterSpec ECPoint ECPublicKeySpec MGF1ParameterSpec PSSParameterSpec)
+           (java.security AlgorithmParameters KeyFactory KeyPairGenerator MessageDigest Signature)
+           (java.security.spec ECGenParameterSpec ECParameterSpec ECPoint ECPublicKeySpec MGF1ParameterSpec PSSParameterSpec
+                               RSAPrivateKeySpec)
+           (javax.crypto Mac)
+           (javax.crypto.spec SecretKeySpec)
            (java.security.interfaces RSAPublicKey)
            (java.security.spec RSAPublicKeySpec)
            (java.util Base64 UUID)))
@@ -90,6 +93,43 @@
             :input (str (parts 0) "." (parts 1))
             :sig (parts 2)}
            (catch Exception _ nil)))))
+
+(def ^:private pss (PSSParameterSpec. "SHA-256" "MGF1" MGF1ParameterSpec/SHA256 32 1))
+
+(defn- hmac ^bytes [alg secret ^String input]
+  (let [n (str "HmacSHA" (subs alg 2))]
+    (.doFinal (doto (Mac/getInstance n) (.init (SecretKeySpec. (byte-array (map unchecked-byte secret)) n)))
+              (.getBytes input "UTF-8"))))
+
+(defn jws
+  "Compact JWS of `claims` under `header`, signed as a script does it: HS* with the bytes in
+  :secret, RS* and PS256 with the private RSA JWK in :jwk."
+  [{:keys [alg] :as header} claims {:keys [secret jwk]}]
+  (let [part #(b64url (.getBytes (json/generate-string %) "UTF-8"))
+        input (str (part (merge {:typ "JWT"} header)) "." (part claims))
+        sig (cond
+              (and secret (#{"HS256" "HS384" "HS512"} alg)) (hmac alg secret input)
+              (and (:d jwk) (#{"RS256" "RS384" "RS512" "PS256"} alg))
+              (let [private (.generatePrivate (KeyFactory/getInstance "RSA")
+                                              (RSAPrivateKeySpec. (BigInteger. 1 (unb64url (:n jwk)))
+                                                                  (BigInteger. 1 (unb64url (:d jwk)))))
+                    sg (doto (Signature/getInstance (algs alg)) (cond-> (= alg "PS256") (.setParameter pss)))]
+                (.sign (doto sg (.initSign private) (.update (.getBytes input "UTF-8")))))
+              :else (throw (ex-info (str "cannot sign with alg " alg " and this key") {})))]
+    (str input "." (b64url sig))))
+
+(defn jws-ok?
+  "Is the signature of `token` right for this secret or public RSA JWK. The key decides which algs
+  count, never the token alone."
+  [token {:keys [secret jwk]}]
+  (boolean
+   (when-let [{:keys [header input sig]} (decode token)]
+     (let [alg (:alg header)]
+       (try
+         (cond
+           secret (and (#{"HS256" "HS384" "HS512"} alg) (MessageDigest/isEqual (hmac alg secret input) (unb64url sig)))
+           jwk (and (#{"RS256" "RS384" "RS512" "PS256"} alg) (sig-ok? alg jwk input (unb64url sig))))
+         (catch Exception _ false))))))
 
 (defn now [] (quot (System/currentTimeMillis) 1000))
 

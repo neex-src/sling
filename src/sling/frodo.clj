@@ -21,7 +21,8 @@
             [sling.engine :as engine]
             [sling.frconfig :as frconfig]
             [sling.mfa]
-            [sling.nodes]))
+            [sling.nodes]
+            [sling.script :as script]))
 
 (defn- read-json [f] (json/parse-string (slurp f) true))
 
@@ -180,13 +181,17 @@
 (defn- script-report [t id]
   (if-let [{:keys [meta source]} (get-in t [:scripts id])]
     (let [legacy (for [[re why] legacy-marks :when (re-find re source)] why)
+          libraries (into #{} (keep #(when (= "LIBRARY" (:context (:meta %))) (:name (:meta %))))
+                          (vals (:scripts t)))
+          no-library (remove libraries (distinct (map second (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" source))))
           bindings (sort (distinct (map second (re-seq #"\b(nodeState|callbacksBuilder|callbacks|action|httpClient|openidm|idRepository|systemEnv|requestHeaders|requestParameters|requestCookies|existingSession|logger|secrets|utils|jwtAssertion|jwtValidator|resumedFromSuspend|cookieName|realm|scriptName|require)\b" source))))]
       {:script (:name meta) :id id :language (:language meta) :evaluatorVersion (:evaluatorVersion meta)
        :bindings (vec bindings)
        :legacy? (= "1.0" (:evaluatorVersion meta))
        :java-classes (vec (sort (distinct (map second (re-seq #"\b((?:org|javax|com|java)\.[\w.]+\.[A-Z]\w*)" source)))))
-       :runs? (= "JAVASCRIPT" (:language meta))
+       :runs? (and (= "JAVASCRIPT" (:language meta)) (empty? no-library))
        :why (vec (concat (when (not= "JAVASCRIPT" (:language meta)) [(str "language " (:language meta))])
+                         (for [l no-library] (str "library " (pr-str l) " is not in the export"))
                          legacy))})
     {:id id :runs? false :why ["script not in the export"]}))
 
@@ -221,7 +226,10 @@
     (println (count (filter :runnable? rows)) "of" (count rows) "journeys run as exported.")
     (println "missing node types, by number of journeys that need them:")
     (doseq [[n c] (sort-by (comp - val) nodes)] (println (format "  %3d  %s" c n)))
-    (println "decision scripts:" (count scripts) "-" (count (filter :runs? scripts)) "next-generation ones run,"
+    (when-let [missing (seq (sort (distinct (remove @script/java-classes (mapcat :java-classes scripts)))))]
+      (println "Java classes named by scripts and not modelled (a script fails when it uses one):")
+      (doseq [c missing] (println (str "  " c))))
+    (println "decision scripts:" (count scripts) "-" (count (filter :runs? scripts)) "run here,"
              (count (remove :runs? scripts)) "do not (" (str/join ", " (distinct (mapcat :why (remove :runs? scripts)))) ")")))
 
 ;; ---- IDM coverage --------------------------------------------------------------------------
