@@ -88,7 +88,7 @@
                 (get-in tenant [:services :users user]))]
     {:outcome (if (and known (some? pw) (= pw (:password known))) "true" "false")}))
 
-(defn- libraries
+(defn libraries
   "The realm's library scripts by name, for `require`."
   [tenant]
   (into {} (for [{:keys [meta source]} (vals (:scripts tenant)) :when (= "LIBRARY" (:context meta))]

@@ -17,6 +17,9 @@
   realm, scope as a list, authGrantId ...), or opaque strings with {:token-format :opaque}. Either
   way the server remembers them, so introspection and revocation behave.
 
+  The realm's access token modification and OIDC claims scripts run as tokens are issued and at
+  userinfo (sling.oauthscript).
+
   Clients come from the tenant (the realm's OAuth2 client exports, as Frodo writes them) merged
   with :clients in services.edn, which is where secrets live, since exports never carry them."
   (:require [cheshire.core :as json]
@@ -24,6 +27,7 @@
             [sling.engine :as engine]
             [sling.idm :as idm]
             [sling.jwt :as jwt]
+            [sling.oauthscript :as oauthscript]
             [sling.outside :as outside]
             [sling.store :as store]
             [sling.web :as web])
@@ -48,6 +52,7 @@
         adv (:advancedOAuth2ClientConfig exported)
         sig (:signEncOAuth2ClientConfig exported)]
     (merge {:id id
+            :config exported
             :type (or (v (:clientType core)) "Confidential")
             :secret (v (:userpassword core))
             :scopes (vec (v (:scopes core)))
@@ -128,6 +133,8 @@
       (every? (set allowed) req) req
       :else nil)))
 
+(defn- users-of [srv realm] (str (store/realm-of @(:tenant srv) realm) "_user"))
+
 (defn- user-claims [user scopes]
   (let [s (set scopes)
         g #(let [x (get user %)] (if (sequential? x) (first x) x))]
@@ -138,31 +145,69 @@
       (s "email") (cond-> (g :mail) (assoc :email (g :mail)))
       (s "phone") (cond-> (g :telephoneNumber) (assoc :phone_number (g :telephoneNumber))))))
 
+(defn- or-refuse
+  "A script's result, or the request refused with the error it failed with."
+  [{:keys [failed] :as r}]
+  (if failed (throw (ex-info "an OAuth2 script failed" {:oauth failed})) r))
+
+(defn- script-context
+  "What an OAuth2 script is told. The resource owner is read now, so a claim is never stale; in
+  a client credentials grant it is the client, which has no attributes."
+  [srv realm client {:keys [sub user session session-id req]} token]
+  (let [u (or (some->> sub (idm/read-obj (:idm srv) (users-of srv realm))) user {:_id sub})]
+    {:client client :token token :user u :username (or (:userName u) sub)
+     :session session :session-id session-id :claims {:sub sub}
+     :request (when req {:requestUri (str (get-in srv [:opts :public-url]) (:path req))
+                         :requestParams (web/form req)})}))
+
+(defn- owner-claims
+  "The claims about the resource owner: what the OIDC claims script computes, else the standard
+  ones of the scopes."
+  [t provider ctx]
+  (if-let [id (:oidc-claims-script provider)]
+    (:claims (or-refuse (oauthscript/claims t id ctx)))
+    (user-claims (:user ctx) (:scope (:token ctx)))))
+
 (defn- issue
   "Mint tokens for a grant. g: {:client c :realm r :sub s :subname n :scope [..] :grant str
-  :auth-time t :nonce n :user obj :refresh? bool}. Returns the token endpoint's JSON body."
-  [{:keys [key tokens opts] :as srv} {:keys [client realm sub subname scope grant auth-time nonce user refresh?]}]
+  :auth-time t :nonce n :user obj :session props :session-id id :req request :refresh? bool
+  :no-scripts? bool}. Returns the token endpoint's JSON body."
+  [{:keys [key tokens opts] :as srv} {:keys [client realm sub subname scope grant auth-time nonce user session
+                                             refresh? no-scripts?] :as g}]
   (let [now (jwt/now)
         ttl (or (:access-ttl client) (:access-ttl opts) 3600)
         iss (issuer srv realm)
         grant-id (rand-id)
-        claims {:sub sub :cts "OAUTH2_STATELESS_GRANT" :auth_level 0 :auditTrackingId (str (UUID/randomUUID))
-                :subname subname :iss iss :tokenName "access_token" :token_type "Bearer" :authGrantId grant-id
-                :client_id (:id client) :aud (:id client) :nbf now :grant_type grant :scope scope
-                :auth_time (or auth-time now) :realm (str "/" (or realm "root")) :exp (+ now ttl) :iat now
-                :expires_in ttl :jti (rand-id)}
+        defaults {:sub sub :cts "OAUTH2_STATELESS_GRANT" :auth_level 0 :auditTrackingId (str (UUID/randomUUID))
+                  :subname subname :iss iss :tokenName "access_token" :token_type "Bearer" :authGrantId grant-id
+                  :client_id (:id client) :aud (:id client) :nbf now :grant_type grant :scope scope
+                  :auth_time (or auth-time now) :realm (str "/" (or realm "root")) :exp (+ now ttl) :iat now
+                  :expires_in ttl :jti (rand-id)}
+        t (tenant-of srv realm)
+        provider (when-not no-scripts? (oauthscript/provider t client))
+        ctx (delay (script-context srv realm client g defaults))
+        changed (when-let [id (:access-token-script provider)]
+                  (or-refuse (oauthscript/modify-token t id @ctx)))
+        exp (or (:expiry changed) (+ now ttl))
+        claims (merge defaults (:fields changed) {:exp exp :expires_in (- exp now)})
         at (if (= :opaque (:token-format opts)) (rand-id) (jwt/sign key claims))
         rt (when refresh? (rand-id))
         idt (when (some #{"openid"} scope)
-              (jwt/sign key (merge {:sub sub :auditTrackingId (:auditTrackingId claims) :subname subname :iss iss
-                                    :tokenName "id_token" :aud (:id client) :azp (:id client) :acr "0"
-                                    :auth_time (or auth-time now) :realm (:realm claims) :exp (+ now ttl) :iat now
-                                    :tokenType "JWTToken"}
-                                   (when nonce {:nonce nonce})
-                                   (user-claims user scope))))]
-    (swap! tokens assoc at {:kind :access :claims claims})
-    (when rt (swap! tokens assoc rt {:kind :refresh :grant (dissoc (assoc claims :user user) :jti) :grant-id grant-id}))
-    (cond-> {:access_token at :scope (str/join " " scope) :token_type "Bearer" :expires_in ttl}
+              (jwt/sign key (merge
+                             ;; a provider puts these in the ID token only when told to
+                             (cond
+                               (nil? provider) (user-claims user scope)
+                               (:claims-in-id-token provider) (owner-claims t provider @ctx))
+                             {:sub sub :auditTrackingId (:auditTrackingId claims) :subname subname :iss iss
+                              :tokenName "id_token" :aud (:id client) :azp (:id client) :acr "0"
+                              :auth_time (or auth-time now) :realm (:realm claims) :exp (+ now ttl) :iat now
+                              :tokenType "JWTToken"}
+                             (when nonce {:nonce nonce}))))]
+    (swap! tokens assoc at {:kind :access :claims claims :custom (keys (:fields changed))})
+    (when rt (swap! tokens assoc rt {:kind :refresh :grant (dissoc (assoc claims :user user :session session) :jti)
+                                     :grant-id grant-id}))
+    (cond-> (merge (:extra changed)
+                   {:access_token at :scope (str/join " " scope) :token_type "Bearer" :expires_in (:expires_in claims)})
       rt (assoc :refresh_token rt)
       idt (assoc :id_token idt))))
 
@@ -177,8 +222,6 @@
 (defn scopes-of [claims] (set (:scope claims)))
 
 ;; ---- grants --------------------------------------------------------------------------------
-
-(defn- users-of [srv realm] (str (store/realm-of @(:tenant srv) realm) "_user"))
 
 (defn- user-by-name [srv realm username]
   (idm/find-by (:idm srv) (users-of srv realm) :userName username))
@@ -202,7 +245,8 @@
         (if-let [scope (grant-scope (:scopes client) (:default-scopes client) (web/form1 req "scope"))]
           (let [u (user-by-name srv realm username)]
             (web/json 200 (issue srv {:client client :realm realm :sub (or (:_id u) username) :subname (or (:_id u) username)
-                                      :scope scope :grant "password" :user u :refresh? true})))
+                                      :scope scope :grant "password" :user u :req req :session (:props (:session res))
+                                      :refresh? true})))
           (web/oauth-error 400 "invalid_scope" "Unknown/invalid scope(s)"))
 
         (and (= :callbacks (:status res)) (< n 5)
@@ -237,7 +281,8 @@
       :else
       (web/json 200 (issue srv {:client client :realm realm :sub (:sub c) :subname (:sub c) :scope (:scope c)
                                 :grant "authorization_code" :auth-time (:auth-time c) :nonce (:nonce c)
-                                :user (:user c) :refresh? true})))))
+                                :user (:user c) :session (:session c) :session-id (:session-id c)
+                                :req req :refresh? true})))))
 
 (defn- refresh-grant [{:keys [tokens] :as srv} realm client req]
   (let [rt (web/form1 req "refresh_token")
@@ -247,7 +292,7 @@
       (let [scope (or (grant-scope (:scope grant) (:scope grant) (web/form1 req "scope")) (:scope grant))]
         (web/json 200 (issue srv {:client client :realm realm :sub (:sub grant) :subname (:subname grant)
                                   :scope scope :grant (:grant_type grant) :auth-time (:auth_time grant)
-                                  :user (:user grant) :refresh? true})))
+                                  :user (:user grant) :session (:session grant) :req req :refresh? true})))
       (web/oauth-error 400 "invalid_grant" "grant is invalid"))))
 
 (defn- service-account-grant
@@ -268,7 +313,9 @@
         (if (empty? scope)
           (web/oauth-error 400 "invalid_scope" "none of the requested scopes is granted to this service account")
           (web/json 200 (dissoc (issue srv {:client {:id "service-account"} :realm realm :sub (:_id sa) :subname (:name sa)
-                                            :scope scope :grant "urn:ietf:params:oauth:grant-type:jwt-bearer"})
+                                            :scope scope :grant "urn:ietf:params:oauth:grant-type:jwt-bearer"
+                                            ;; the root realm's own, not the default realm's scripts
+                                            :no-scripts? true})
                                 :refresh_token)))))))
 
 (defn- trusted-issuer-grant
@@ -294,7 +341,8 @@
       (if-let [scope (grant-scope (cond->> (:scopes client) consented (filter consented)) (:default-scopes client) (web/form1 req "scope"))]
         (let [u (or (idm/read-obj (:idm srv) (str realm "_user") owner) (user-by-name srv realm owner))]
           (web/json 200 (issue srv {:client client :realm realm :sub (or (:_id u) owner) :subname (or (:_id u) owner)
-                                    :scope scope :grant "urn:ietf:params:oauth:grant-type:jwt-bearer" :user u})))
+                                    :scope scope :grant "urn:ietf:params:oauth:grant-type:jwt-bearer" :user u
+                                    :req req})))
         (web/oauth-error 400 "invalid_scope" "Unknown/invalid scope(s)")))))
 
 (defn- token-endpoint [srv realm req]
@@ -311,7 +359,7 @@
             "client_credentials"
             (if-let [scope (grant-scope (:scopes client) (:default-scopes client) (web/form1 req "scope"))]
               (web/json 200 (issue srv {:client client :realm realm :sub (:id client) :subname (:id client)
-                                        :scope scope :grant grant}))
+                                        :scope scope :grant grant :req req}))
               (web/oauth-error 400 "invalid_scope" "Unknown/invalid scope(s)"))
             "password" (password-grant srv realm client req)
             "authorization_code" (code-grant srv realm client req)
@@ -350,12 +398,14 @@
         (if (= "token" (p "response_type"))
           ;; the implicit grant: the token itself, in the fragment of the redirect
           (let [t (issue srv {:client client :realm realm :sub (:user-id session) :subname (:user-id session) :scope scope
-                              :grant "implicit" :auth-time (:auth-time session) :nonce (p "nonce") :user (:user session)})]
+                              :grant "implicit" :auth-time (:auth-time session) :nonce (p "nonce") :user (:user session)
+                              :session (:props session) :session-id (:tokenId session) :req req})]
             (web/redirect (str redirect "#" (web/query-string (assoc (select-keys t [:access_token :token_type :expires_in :scope])
                                                                      :state (p "state") :iss (issuer srv realm))))))
           (let [code (rand-id)]
             (swap! codes assoc code {:client (:id client) :realm realm :redirect-uri redirect :scope scope :sub (:user-id session)
                                      :user (:user session) :auth-time (:auth-time session) :nonce (p "nonce")
+                                     :session (:props session) :session-id (:tokenId session)
                                      :challenge (p "code_challenge") :method (p "code_challenge_method")
                                      :exp (+ (jwt/now) 120)})
             (back {:code code})))
@@ -363,26 +413,31 @@
 
 ;; ---- introspect, userinfo, revoke, discovery -----------------------------------------------
 
-(defn- introspect [srv realm req]
+(defn- introspect [{:keys [tokens] :as srv} realm req]
   (let [{:keys [client error]} (authenticate-client srv realm req)
-        claims (token-claims srv (web/form1 req "token"))]
+        token (web/form1 req "token")
+        claims (token-claims srv token)]
     (cond
       error error
       (not (and claims (issued-in? claims realm))) (web/json 200 {:active false})
       (not (or (= (:client_id claims) (:id client)) (some #{"am-introspect-all-tokens"} (:scopes client))))
       (web/json 200 {:active false})
       :else
-      (web/json 200 {:active true :scope (str/join " " (:scope claims)) :realm (:realm claims)
-                     :client_id (:client_id claims) :user_id (:sub claims) :username (:subname claims)
-                     :token_type "Bearer" :exp (:exp claims) :sub (:sub claims) :subname (:subname claims)
-                     :iss (:iss claims) :auth_level 0 :authGrantId (:authGrantId claims)
-                     :auditTrackingId (:auditTrackingId claims) :expires_in (- (:exp claims) (jwt/now))}))))
+      (web/json 200 (merge (select-keys claims (:custom (get @tokens token)))
+                           {:active true :scope (str/join " " (:scope claims)) :realm (:realm claims)
+                            :client_id (:client_id claims) :user_id (:sub claims) :username (:subname claims)
+                            :token_type "Bearer" :exp (:exp claims) :sub (:sub claims) :subname (:subname claims)
+                            :iss (:iss claims) :auth_level 0 :authGrantId (:authGrantId claims)
+                            :auditTrackingId (:auditTrackingId claims) :expires_in (- (:exp claims) (jwt/now))})))))
 
 (defn- userinfo [srv realm req]
   (let [claims (token-claims srv (or (web/bearer req) (web/form1 req "access_token")))]
     (if (and claims (issued-in? claims realm) (some #{"openid"} (:scope claims)))
-      (let [u (idm/read-obj (:idm srv) (users-of srv realm) (:sub claims))]
-        (web/json 200 (merge {:sub (:sub claims) :subname (:subname claims)} (user-claims u (:scope claims)))))
+      (let [t (tenant-of srv realm)
+            client (get (clients t) (:client_id claims))
+            ctx (script-context srv realm client {:sub (:sub claims) :req req} claims)]
+        (web/json 200 (merge {:sub (:sub claims) :subname (:subname claims)}
+                             (owner-claims t (oauthscript/provider t client) ctx))))
       (web/json 401 {:error "invalid_token" :error_description "The access token provided is expired, revoked, malformed, or invalid for other reasons."}))))
 
 (defn- revoke [{:keys [tokens] :as srv} realm req]
@@ -413,9 +468,7 @@
      :scopes_supported (vec (sort (distinct (mapcat :scopes (vals (clients (tenant-of srv realm)))))))
      :claims_supported ["sub" "subname" "email" "given_name" "family_name" "name" "phone_number"]}))
 
-(defn handle
-  "Dispatch one request under /am/oauth2[/realms/root/realms/<realm>]/<rest>."
-  [srv req realm rest]
+(defn- dispatch [srv req realm rest]
   (case [(:method req) rest]
     ["GET" ".well-known/openid-configuration"] (web/json 200 (discovery srv realm))
     ["GET" "connect/jwk_uri"] (web/json 200 (jwt/jwks (:key srv)))
@@ -429,3 +482,12 @@
     ["GET" "connect/endSession"] (do (when-let [s (sso-session srv req)] (swap! (:sso srv) dissoc (:tokenId s)))
                                      (if-let [u (web/param req "post_logout_redirect_uri")] (web/redirect u) (web/json 200 {})))
     (web/error 404 (str "no OAuth2 endpoint " (:method req) " " rest))))
+
+(defn handle
+  "Dispatch one request under /am/oauth2[/realms/root/realms/<realm>]/<rest>."
+  [srv req realm rest]
+  (try (dispatch srv req realm rest)
+       (catch clojure.lang.ExceptionInfo e
+         (if-let [{:keys [status error description]} (:oauth (ex-data e))]
+           (web/oauth-error status error description)
+           (throw e)))))

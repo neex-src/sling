@@ -1,0 +1,10 @@
+{
+  "_id": "a0000000-0000-4000-8000-000000000101",
+  "context": "OAUTH2_ACCESS_TOKEN_MODIFICATION",
+  "evaluatorVersion": "1.0",
+  "language": "JAVASCRIPT",
+  "name": "access-token-modification",
+  "script": {
+    "file": "scripts-content/OAUTH2_ACCESS_TOKEN_MODIFICATION/access-token-modification.js"
+  }
+}

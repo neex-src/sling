@@ -50,7 +50,7 @@
 
 ;; ---- several realms ------------------------------------------------------------------------
 
-(def ^:private realm-owned [:trees :nodes :scripts :clients :trusted-issuers :default-journey])
+(def ^:private realm-owned [:trees :nodes :scripts :clients :trusted-issuers :oauth2 :default-journey])
 
 (defn- combine [a b]
   (cond (and (map? a) (map? b)) (merge-with combine a b)
