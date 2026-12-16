@@ -159,3 +159,64 @@
         (is (= "main greets ana" (-> r :logs first :message)))))
     (testing "a library that is not there fails by name"
       (is (re-find #"no library script named nope" (:error (node "require('nope'); action.goTo('ok');")))))))
+
+(def ^:private jose-imports
+  "The classes and keys the JWT tests use."
+  (str "var fr = JavaImporter(javax.crypto.spec.SecretKeySpec, org.forgerock.json.jose.builders.JwtBuilderFactory,"
+       " org.forgerock.json.jose.jwe.EncryptedJwt, org.forgerock.json.jose.jwe.EncryptionMethod,"
+       " org.forgerock.json.jose.jwe.JweAlgorithm, org.forgerock.json.jose.jwe.SignedThenEncryptedJwt,"
+       " org.forgerock.json.jose.jws.EncryptedThenSignedJwt, org.forgerock.json.jose.jws.JwsAlgorithm,"
+       " org.forgerock.json.jose.jws.handlers.SecretHmacSigningHandler, org.forgerock.json.jose.jwt.JwtClaimsSet,"
+       " org.forgerock.secrets.SecretBuilder, org.forgerock.secrets.keys.SigningKey,"
+       " org.forgerock.util.encode.Base64);"
+       "var encryptionKey = fr.SecretKeySpec(fr.Base64.decode(systemEnv.getProperty('esv.enc')), 'AES');"
+       "var builder = new fr.SecretBuilder(); builder.secretKey(new fr.SecretKeySpec(fr.Base64.decode(systemEnv.getProperty('esv.sig')), 'Hmac'));"
+       "var handler = new fr.SecretHmacSigningHandler(new fr.SigningKey(builder));"))
+
+(def ^:private keys-of-test
+  "32 bytes each, as base64 in ESVs."
+  {:enc (vec (range 32)) :sig (vec (range 32 64))})
+
+(defn- jose [src]
+  (let [b64 #(.encodeToString (java.util.Base64/getEncoder) (byte-array %))]
+    (script/run-script (str jose-imports src) {} {:esv {"esv.enc" (b64 (:enc keys-of-test)) "esv.sig" (b64 (:sig keys-of-test))}}
+                       {:legacy true})))
+
+(deftest encrypted-jwts
+  (testing "a token encrypted and read back: dir with A128CBC-HS256 under one AES key"
+    (let [r (jose (str "var claims = new fr.JwtClaimsSet(); claims.setClaims({sub: 'ana', n: 7});"
+                       "var jwt = new fr.JwtBuilderFactory().jwe(encryptionKey).headers().alg(fr.JweAlgorithm.DIRECT)"
+                       "  .enc(fr.EncryptionMethod.A128CBC_HS256).done().claims(claims).build();"
+                       "var read = new fr.JwtBuilderFactory().reconstruct(jwt, fr.EncryptedJwt); read.decrypt(encryptionKey);"
+                       "nodeState.putShared('jwt', jwt);"
+                       "outcome = read.getClaimsSet().getSubject() + read.getClaimsSet().getClaim('n') + ' ' + read.getClaimsSet();"))]
+      (is (= "ana7 {\"sub\":\"ana\",\"n\":7}" (:outcome r)) (:error r))
+      (is (= 5 (count (clojure.string/split (get (:shared r) "jwt") #"\." -1))))
+      (is (nil? (jwt/jwe-open (get (:shared r) "jwt") {:secret (:sig keys-of-test)})) "another key opens nothing")))
+  (testing "a signed token inside an encrypted one, and the other way round"
+    (let [claims {:sub "ana" :exp (+ (jwt/now) 60)}
+          signed (jwt/jws {:alg "HS256"} claims {:secret (:sig keys-of-test)})
+          sealed #(jwt/jwe {:alg "dir" :enc "A128CBC-HS256"} % {:secret (:enc keys-of-test)})
+          inner-signed (sealed signed)
+          outer-signed (let [head (jwt/b64url (.getBytes "{\"alg\":\"HS256\",\"cty\":\"JWT\"}"))
+                             body (jwt/b64url (.getBytes ^String (sealed (cheshire.core/generate-string claims))))
+                             mac (doto (javax.crypto.Mac/getInstance "HmacSHA256")
+                                   (.init (javax.crypto.spec.SecretKeySpec. (byte-array (:sig keys-of-test)) "HmacSHA256")))]
+                         (str head "." body "." (jwt/b64url (.doFinal mac (.getBytes (str head "." body))))))]
+      (doseq [[token cls] [[inner-signed "SignedThenEncryptedJwt"] [outer-signed "EncryptedThenSignedJwt"]]]
+        (let [r (jose (str "var jwt = new fr.JwtBuilderFactory().reconstruct('" token "', fr." cls "); jwt.decrypt(encryptionKey);"
+                           "outcome = jwt.verify(handler) + ' ' + jwt.getClaimsSet().getSubject();"))]
+          (is (= "true ana" (:outcome r)) (str cls " " (:error r))))))))
+
+(deftest next-generation-jwt-utils-and-secrets
+  (let [r (script/run-script
+           (str "var key = {kty: 'oct', k: utils.base64url.encode('0123456789abcdef0123456789abcdef')};"
+                "var t = jwtAssertion.generateJwt({jwtType: 'SIGNED', jwsAlgorithm: 'HS256', issuer: 'me', subject: 'ana',"
+                "  audience: 'you', validityMinutes: 5, signingKey: key, claims: {tier: 'gold'}});"
+                "var c = jwtValidator.validateJwtClaims({jwtType: 'SIGNED', jwtToken: t, issuer: 'me', audience: 'you', signingKey: key});"
+                "nodeState.putShared('out', [c.sub, c.tier, utils.base64.decode(utils.base64.encode('h\u00e9')),"
+                "  secrets.getGenericSecret('esv.k').getAsUtf8(), utils.crypto.randomUUID().length].join(' '));"
+                "try { jwtValidator.validateJwtClaims({jwtToken: t, issuer: 'other', signingKey: key}); } catch (e) { nodeState.putShared('bad', 'yes'); }"
+                "action.goTo('ok');")
+           {} {:secrets {"esv.k" "s3"}})]
+    (is (= {"out" "ana gold h\u00e9 s3 36" "bad" "yes"} (:shared r)) (:error r))))

@@ -136,19 +136,7 @@
     return req;
   });
   // ---- values ---------------------------------------------------------------------------------
-  // Java bytes are signed
-  var utf8 = function (s) {
-    var e = encodeURIComponent(s), b = [];
-    for (var i = 0; i < e.length; i++) {
-      var c = e.charCodeAt(i);
-      if (e[i] === "%") { c = parseInt(e.substr(i + 1, 2), 16); i += 2; }
-      b.push(c > 127 ? c - 256 : c);
-    }
-    return b;
-  };
-  var fromUtf8 = function (b) {
-    return decodeURIComponent(b.map(function (x) { return "%" + ("0" + (x & 255).toString(16)).slice(-2); }).join(""));
-  };
+  var utf8 = o.utf8, fromUtf8 = o.fromUtf8;
   // Rhino gives a JS string Java's String methods too
   var javaString = {
     equals: function (x) { return x !== null && x !== undefined && String(this) === String(x); },
@@ -176,13 +164,7 @@
     return e;
   });
   defclass("java.lang.System", function () {}, { currentTimeMillis: function () { return Date.now(); } });
-  defclass("java.util.UUID", function () {}, {
-    randomUUID: function () {
-      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
-        var r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16);
-      });
-    }
-  });
+  defclass("java.util.UUID", function () {}, { randomUUID: o.uuid });
   defclass("com.sun.identity.idm.IdType", function () {}, { USER: "user", AGENT: "agent", GROUP: "group" });
 
   // ---- collections ----------------------------------------------------------------------------
@@ -277,9 +259,16 @@
     var c = {};
     var set = function (k, v) { c[k] = v; return self; };
     var get = function (k) { return has(c, k) ? c[k] : null; };
-    var date = function (k) { return has(c, k) ? new Date(c[k] * 1000) : null; };
+    var date = function (k) {
+      if (!has(c, k)) return null;
+      var d = new Date(c[k] * 1000);
+      d.before = function (x) { return d.getTime() < x.getTime(); };
+      d.after = function (x) { return d.getTime() > x.getTime(); };
+      return d;
+    };
     var self = {
       setClaim: set, getClaim: get,
+      get: function (k) { return jsonValue(get(k)); }, keys: function () { return list(Object.keys(c)); },
       setClaims: function (m) { var src = plain(m); Object.keys(src).forEach(function (k) { c[k] = src[k]; }); return self; },
       setIssuer: function (v) { return set("iss", v); }, getIssuer: function () { return get("iss"); },
       setSubject: function (v) { return set("sub", v); }, getSubject: function () { return get("sub"); },
@@ -323,36 +312,100 @@
   defclass(JOSE + "jws.handlers.SecretHmacSigningHandler", function (k) { return holds(k); });
   defclass(JOSE + "jws.handlers.SecretRSASigningHandler", function (k) { return holds(k); });
   defclass(JOSE + "jws.SignedJwt", function () { throw new Error("use JwtBuilderFactory"); });
+  var parts = function (token) { return String(token).split(".").length; };
+  // what reconstruct gives: a signed token, an encrypted one, or one inside the other
+  var received = function (token) {
+    var text = String(token), claims = null, inner = null;
+    var read = function (t) {
+      var jwt = o.call("jwt.read", { token: t });
+      if (jwt === null) throw new Error("sling: not a JWT");
+      claims = claimsSet(jwt.claims);
+    };
+    var signedOutside = parts(text) === 3;
+    if (signedOutside) {
+      var body = fromUtf8(o.call("base64.decode", { text: text.split(".")[1].replace(/-/g, "+").replace(/_/g, "/") }));
+      if (parts(body) === 5) inner = body; else read(text);
+    } else inner = text;
+    return {
+      decrypt: function (key) {
+        var opened = o.call("jwt.open", { token: inner, key: key.__key });
+        if (opened === null) throw new Error("sling: this key does not open the JWT");
+        if (parts(opened.plain) === 3) { inner = opened.plain; read(opened.plain); }
+        else claims = claimsSet(JSON.parse(opened.plain));
+      },
+      verify: function (handler) { return o.call("jwt.verify", { token: signedOutside ? text : inner, key: handler.__key }); },
+      getClaimsSet: function () {
+        if (claims === null) throw new Error("sling: decrypt the JWT before reading its claims");
+        return claims;
+      },
+      build: function () { return text; }
+    };
+  };
+  defclass(JOSE + "jws.EncryptedThenSignedJwt", function () { throw new Error("use JwtBuilderFactory"); });
+  defclass(JOSE + "jwe.EncryptedJwt", function () { throw new Error("use JwtBuilderFactory"); });
+  defclass(JOSE + "jwe.SignedThenEncryptedJwt", function () { throw new Error("use JwtBuilderFactory"); });
+  defclass(JOSE + "jwe.JweAlgorithm", function () {}, { RSA_OAEP: "RSA-OAEP", RSA_OAEP_256: "RSA-OAEP-256", DIRECT: "dir" });
+  defclass(JOSE + "jwe.EncryptionMethod", function () {},
+           { A128GCM: "A128GCM", A192GCM: "A192GCM", A256GCM: "A256GCM", A128CBC_HS256: "A128CBC-HS256",
+             A192CBC_HS384: "A192CBC-HS384", A256CBC_HS512: "A256CBC-HS512" });
+
+  // a header builder that hands back `owner` when done
+  var headers = function (header, owner) {
+    var set = function (k) { return function (v) { header[k] = String(v); return h; }; };
+    var h = { alg: set("alg"), enc: set("enc"), kid: set("kid"), typ: set("typ"), cty: set("cty"),
+              header: function (k, v) { header[k] = v; return h; }, done: function () { return owner; } };
+    return h;
+  };
   defclass(JOSE + "builders.JwtBuilderFactory", function () {
     return {
       jws: function (handler) {
-        var header = {}, claims = claimsSet();
-        var h = {
-          alg: function (a) { header.alg = String(a); return h; },
-          kid: function (k) { header.kid = String(k); return h; },
-          typ: function (t) { header.typ = String(t); return h; },
-          header: function (k, v) { header[k] = v; return h; },
-          done: function () { return b; }
-        };
-        var b = {
-          headers: function () { return h; },
-          claims: function (c) { claims = c; return b; },
-          build: function () { return o.call("jwt.sign", { header: header, claims: plain(claims), key: handler.__key }); }
+        var header = {}, claims = claimsSet(), b = {};
+        b.headers = function () { return headers(header, b); };
+        b.claims = function (c) { claims = c; return b; };
+        b.build = function () { return o.call("jwt.sign", { header: header, claims: plain(claims), key: handler.__key }); };
+        return b;
+      },
+      jwe: function (key) {
+        var header = {}, claims = claimsSet(), signing = null, b = {};
+        b.headers = function () { return headers(header, b); };
+        b.claims = function (c) { claims = c; return b; };
+        b.signedWith = b.sign = function (handler, alg) { signing = { handler: handler, alg: String(alg) }; return b; };
+        b.build = function () {
+          var body = plain(claims), text = JSON.stringify(body);
+          if (signing) {
+            text = o.call("jwt.sign", { header: { alg: signing.alg }, claims: body, key: signing.handler.__key });
+            header.cty = "JWT";
+          }
+          return o.call("jwt.encrypt", { header: header, plain: text, key: key.__key });
         };
         return b;
       },
-      reconstruct: function (token) {
-        var jwt = o.call("jwt.read", { token: String(token) });
-        if (jwt === null) throw new Error("sling: not a signed JWT");
-        var claims = claimsSet(jwt.claims);
-        return {
-          verify: function (handler) { return o.call("jwt.verify", { token: String(token), key: handler.__key }); },
-          getClaimsSet: function () { return claims; },
-          build: function () { return String(token); }
-        };
-      }
+      reconstruct: function (token) { return received(token); }
     };
   });
+
+  // ---- OAuth2 claim scripts and SAML ----------------------------------------------------------
+  defclass("org.forgerock.oauth2.core.UserInfoClaims", function (values, scopes) {
+    return { values: plain(values), compositeScopes: plain(scopes),
+             getValues: function () { return values; }, getCompositeScopes: function () { return scopes; } };
+  });
+  defclass("org.forgerock.openidconnect.Claim", function (name, value, locale) {
+    return { getName: function () { return name; }, getValues: function () { return list([].concat(value === undefined ? [] : value)); },
+             getValue: function () { return value; }, getLocale: function () { return locale || null; } };
+  });
+  var failure = function (name, code) {
+    defclass(name, function (message) {
+      var e = new Error(code + ": " + (message === undefined ? name : message));
+      e.getMessage = function () { return message === undefined ? null : String(message); };
+      return e;
+    });
+  };
+  var OE = "org.forgerock.oauth2.core.exceptions.";
+  failure(OE + "InvalidRequestException", "invalid_request");
+  failure(OE + "InvalidScopeException", "invalid_scope");
+  failure(OE + "ServerException", "server_error");
+  failure("com.sun.identity.saml2.common.SAML2Exception", "saml_error");
+  defclass("org.forgerock.http.protocol.Response", function () { throw new Error("responses come from httpClient.send"); });
 
   var ns = function (path) {
     if (has(classes, path)) return classes[path];
