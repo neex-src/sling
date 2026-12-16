@@ -19,5 +19,9 @@
       "openid"
     ],
     "userpassword": "${CLIENT_SECRET_SHOP}"
+  },
+  "overrideOAuth2ClientConfig": {
+    "providerOverridesEnabled": true,
+    "customLoginUrlTemplate": "https://login.example.test/shop/demo?goto=\\${goto}<#if acrValues??>&acr_values=\\${acrValues}</#if><#if realm??>&realm=\\${realm}</#if>"
   }
 }

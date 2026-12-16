@@ -102,7 +102,20 @@
                                               (web/query-string {:client_id "shop-app" :response_type "code" :scope "openid"
                                                                  :redirect_uri "http://app.example.test/shop"}))
                                    :headers {"Cookie" cookie}))]
-    (is (str/includes? authorize "/am/XUI/?realm=/bravo") "asked to log in to bravo")))
+    (is (str/ends-with? authorize "&realm=%2Fbravo") "asked to log in to bravo")))
+
+(deftest a-client-with-its-own-login-address-sends-the-browser-there
+  (let [authorize #(:location (call "GET" (str "/am/oauth2/realms/root/realms/bravo/authorize?"
+                                              (web/query-string (merge {:client_id "shop-app" :response_type "code"
+                                                                        :scope "openid"
+                                                                        :redirect_uri "http://app.example.test/shop"}
+                                                                       %)))))]
+    (testing "the export's address, filled in as Ping fills its template"
+      (is (str/starts-with? (authorize {}) "https://login.example.test/shop/demo?goto=http%3A%2F%2F"))
+      (is (str/includes? (authorize {:acr_values "Login"}) "&acr_values=Login&realm=")))
+    (testing "a login UI run locally keeps the client's path"
+      (swap! (:tenant *srv*) assoc-in [:services :login-origin] "http://localhost:4200")
+      (is (str/starts-with? (authorize {}) "http://localhost:4200/shop/demo?goto=")))))
 
 (deftest one-realm-when-asked
   (let [s (start :realm "bravo")]

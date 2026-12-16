@@ -391,16 +391,19 @@
 
 (defn- login-page
   "Where a browser without a session signs in, to come back to this authorize request: the
-  tenant's own login UI (:login-url in services.edn, else the export's custom login URL), else
-  ours."
+  export's custom login URL, else the default page. :login-origin in services.edn takes the place of
+  that URL's scheme and host, for a login UI run locally; each client keeps its path and query."
   [{:keys [opts] :as srv} realm client req]
   (let [t (tenant-of srv realm)
         goto (str (issuer srv realm) "/authorize?" (web/query-string (update-vals (web/form req) first)))
-        at (str "/" (or realm "root"))]
-    (if-let [template (or (get-in t [:services :login-url]) (oauthscript/login-url t client))]
-      (fill template {"goto" goto "gotoUrl" goto "realm" at
-                      "acrValues" (web/form1 req "acr_values") "locale" (web/form1 req "ui_locales")
-                      "service" (web/form1 req "service") "module" (web/form1 req "module")})
+        at (str "/" (or realm "root"))
+        local (get-in t [:services :login-origin])]
+    (if-let [template (oauthscript/login-url t client)]
+      (-> template
+          (cond-> local (str/replace-first #"^https?://[^/?#]+" local))
+          (fill {"goto" goto "gotoUrl" goto "realm" at
+                 "acrValues" (web/form1 req "acr_values") "locale" (web/form1 req "ui_locales")
+                 "service" (web/form1 req "service") "module" (web/form1 req "module")}))
       (str (:public-url opts) "/am/XUI/?realm=" at "&goto=" (web/url-encode goto)))))
 
 (defn- authorize [{:keys [codes opts] :as srv} realm req]
