@@ -363,6 +363,17 @@
         b.headers = function () { return headers(header, b); };
         b.claims = function (c) { claims = c; return b; };
         b.build = function () { return o.call("jwt.sign", { header: header, claims: plain(claims), key: handler.__key }); };
+        // signed, then encrypted: the token signed so far becomes what gets encrypted
+        b.encrypt = function (key) {
+          var outer = {}, e = {};
+          e.headers = function () { return headers(outer, e); };
+          e.claims = function (c) { claims = c; return e; };
+          e.build = function () {
+            outer.cty = "JWT";
+            return o.call("jwt.encrypt", { header: outer, plain: b.build(), key: key.__key });
+          };
+          return e;
+        };
         return b;
       },
       jwe: function (key) {
@@ -370,13 +381,11 @@
         b.headers = function () { return headers(header, b); };
         b.claims = function (c) { claims = c; return b; };
         b.signedWith = b.sign = function (handler, alg) { signing = { handler: handler, alg: String(alg) }; return b; };
+        // signedWith signs the outside: encrypted, then signed
         b.build = function () {
-          var body = plain(claims), text = JSON.stringify(body);
-          if (signing) {
-            text = o.call("jwt.sign", { header: { alg: signing.alg }, claims: body, key: signing.handler.__key });
-            header.cty = "JWT";
-          }
-          return o.call("jwt.encrypt", { header: header, plain: text, key: key.__key });
+          var sealed = o.call("jwt.encrypt", { header: header, plain: JSON.stringify(plain(claims)), key: key.__key });
+          if (!signing) return sealed;
+          return o.call("jwt.sign", { header: { alg: signing.alg, cty: "JWT" }, claims: sealed, key: signing.handler.__key });
         };
         return b;
       },

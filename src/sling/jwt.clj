@@ -112,9 +112,10 @@
 
 (defn jws
   "Compact JWS of `claims` under `header`, signed as a script does it: HS* with the bytes in
-  :secret, RS* and PS256 with the private RSA JWK in :jwk."
+  :secret, RS* and PS256 with the private RSA JWK in :jwk. A string is signed as it is (a JWE
+  inside a signed token), anything else as JSON."
   [{:keys [alg] :as header} claims {:keys [secret jwk]}]
-  (let [part #(b64url (.getBytes (json/generate-string %) "UTF-8"))
+  (let [part #(b64url (.getBytes ^String (if (string? %) % (json/generate-string %)) "UTF-8"))
         input (str (part (merge {:typ "JWT"} header)) "." (part claims))
         sig (cond
               (and secret (#{"HS256" "HS384" "HS512"} alg)) (hmac alg secret input)

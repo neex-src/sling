@@ -206,7 +206,18 @@
       (doseq [[token cls] [[inner-signed "SignedThenEncryptedJwt"] [outer-signed "EncryptedThenSignedJwt"]]]
         (let [r (jose (str "var jwt = new fr.JwtBuilderFactory().reconstruct('" token "', fr." cls "); jwt.decrypt(encryptionKey);"
                            "outcome = jwt.verify(handler) + ' ' + jwt.getClaimsSet().getSubject();"))]
-          (is (= "true ana" (:outcome r)) (str cls " " (:error r))))))))
+          (is (= "true ana" (:outcome r)) (str cls " " (:error r)))))))
+  (testing "both nested chains of the builder, read back"
+    (let [header ".headers().alg(fr.JwsAlgorithm.HS256).done()"
+          sealed ".headers().alg(fr.JweAlgorithm.DIRECT).enc(fr.EncryptionMethod.A128CBC_HS256).done()"]
+      (doseq [[cls chain] [["SignedThenEncryptedJwt" (str ".jws(handler)" header ".encrypt(encryptionKey)" sealed ".claims(claims)")]
+                           ["EncryptedThenSignedJwt" (str ".jwe(encryptionKey)" sealed ".claims(claims)"
+                                                          ".signedWith(handler, fr.JwsAlgorithm.HS256)")]]]
+        (let [r (jose (str "var claims = new fr.JwtClaimsSet(); claims.setClaims({sub: 'ana'});"
+                           "var jwt = new fr.JwtBuilderFactory()" chain ".build();"
+                           "var read = new fr.JwtBuilderFactory().reconstruct(jwt, fr." cls "); read.decrypt(encryptionKey);"
+                           "outcome = [jwt.split('.').length, read.verify(handler), read.getClaimsSet().getSubject()].join(' ');"))]
+          (is (= (str (if (= cls "SignedThenEncryptedJwt") 5 3) " true ana") (:outcome r)) (str cls " " (:error r))))))))
 
 (deftest next-generation-jwt-utils-and-secrets
   (let [r (script/run-script
