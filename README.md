@@ -63,15 +63,29 @@ The folder is the one that holds `realms/`. It is only read, never written.
 `http://localhost:8080/sling/ui`, while `bb serve` runs.
 
 - **Runs**: what each request did, live. Filter it, click a line to open it, double click a value
-  that was missing to set it.
+  that was missing to set it. Under a journey step: run it again, with other state or with the
+  failing node made to say something else, draw it, or save the sign-in as a test.
+- **Journeys**: the journey drawn, the way a run went in green.
 - **Values**: double click an ESV to change it. No restart.
 - **Calls**: per start of a URL: call the real service, refuse, send it to another address, or give
   a fake answer. "keep this answer" on a seen call turns it into the fake.
+- **Users** and **Sessions**: add and change test users, sign in as one, see sessions and token
+  claims.
 - **Mail**: the codes and links the journeys sent.
+- **Search**: where a value, an ESV name or a script id is used.
 - **Check**: the `bb coverage` lists.
 
 Changes go to `local/overrides.edn`, which git ignores. A saved script or config file is picked up
 by itself. A change to the code needs a restart.
+
+## Saved sign-ins
+
+"save as test" writes `local/tests/<name>.edn`, with what was typed, passwords included. Run them
+all again, with the same options as `bb serve`:
+
+    bb replay --fr-config <env folder> --services users.edn --public-url http://localhost:8080
+
+Each prints `PASS`, or `FAIL` with the first node that went another way.
 
 ## Breakpoints
 
@@ -122,6 +136,7 @@ A call into a part that is off answers 404 with the name of the part. `X-Sling-D
     bb demo                  # the test fr-config folder in the browser
     bb image                 # container image localhost/sling:<VERSION>
     bb coverage <dir>        # what of a configuration runs here, and what blocks the rest
+    bb replay ...            # run the saved sign-ins again
     bb deploy --base URL --token T [--dry-run]    # put tenant/ onto a tenant API
     bb login --base URL --user U --password P     # log in like a client would
     bb hrdb:up / bb hrdb:down                     # the HR database (Postgres in Podman)
