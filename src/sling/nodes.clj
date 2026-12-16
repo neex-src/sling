@@ -378,7 +378,7 @@
         pick (fn [state k fallback] (or (get state k) (get attrs (keyword k)) (get attrs k) (get state fallback)))
         user (pick (:shared session) (or (:identityAttribute config) "userName") "username")
         password (pick (:transient session) (or (:passwordAttribute config) "password") "password")]
-    {:outcome (cond (not (and (seq user) (seq password))) "MISSING_INPUT"
+    {:outcome (cond (not (and (seq user) (seq password))) "MISSING"
                     (= password (get-in tenant [:services :users user :password])) "AUTHENTICATED"
                     :else "FAILED")}))
 

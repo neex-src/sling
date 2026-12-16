@@ -88,7 +88,7 @@
     (is (= "true" (outcome "TermsAndConditionsDecisionNode" {} :shared ana)))
     (is (= "true" (outcome "AgentDataStoreDecisionNode" {} :shared {"username" "agent-1"} :transient {"password" "s1"})))
     (is (= "false" (outcome "AgentDataStoreDecisionNode" {} :shared {"username" "agent-1"} :transient {"password" "no"})))
-    (is (= ["AUTHENTICATED" "FAILED" "MISSING_INPUT"]
+    (is (= ["AUTHENTICATED" "FAILED" "MISSING"]
            (for [pw ["pw" "no" nil]]
              (outcome "PassthroughAuthenticationNode" {} :shared ana :transient {"password" pw}))))))
 
