@@ -9,7 +9,8 @@
 
   An SSO session is what a successful /authenticate leaves behind:
   {tokenId {:username :user-id :user :realm :props :auth-time}}."
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [sling.web :as web])
   (:import (java.util Base64)))
 
@@ -98,50 +99,22 @@
 
 ;; ---- the login page ------------------------------------------------------------------------
 
+(defn- html-text [s] (str/escape (str s) {\< "&lt;" \> "&gt;" \& "&amp;" \" "&quot;"}))
+
+(defn- journey-links
+  "Not on the real page: every journey of every realm, to click."
+  [realms]
+  (str/join
+   (for [[realm {:keys [trees]}] (sort-by key realms)]
+     (str "<p><b>" (html-text realm) "</b> "
+          (str/join " " (for [j (sort (keys trees))]
+                          (str "<a href=\"/am/XUI/?realm=/" (web/url-encode realm) "&amp;authIndexType=service&amp;authIndexValue="
+                               (web/url-encode j) "\">" (html-text j) "</a>")))
+          "</p>"))))
+
 (defn login-page
   "A plain page that runs a journey through /authenticate, one round of callbacks at a time, and
-  follows `goto` once the session cookie is set. Stands in for the hosted login UI."
-  [req]
-  (let [realm (str/replace (or (web/param req "realm") "/alpha") #"^/" "")
-        journey (web/param req "authIndexValue")]
-    (web/html
-     (str "<!doctype html><meta charset=utf-8><title>sling sign-in</title>
-<style>body{font:16px system-ui;max-width:26rem;margin:3rem auto;padding:0 1rem}label{display:block;margin:.8rem 0 .2rem}
-input,select{width:100%;padding:.5rem;font:inherit}button{margin-top:1rem;padding:.5rem 1rem;font:inherit}
-.msg{color:#a33}.note{color:#666;font-size:.85rem}</style>
-<h1>Sign in</h1><p class=note>sling fake tenant, realm " realm "</p><form id=f></form><p class=msg id=m></p>
-<script>
-const sid=new URLSearchParams(location.search).get('suspendedId');
-const url='/am/json/realms/root/realms/" realm "/authenticate'+(sid?'?suspendedId='+encodeURIComponent(sid):'" (when journey (str "?authIndexType=service&authIndexValue=" journey)) "');
-const goto=new URLSearchParams(location.search).get('goto');
-let state=null;
-async function post(body){
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','Accept-API-Version':'resource=2.1, protocol=1.0'},body:body?JSON.stringify(body):null,credentials:'include'});
-  return [r.status, await r.json()];
-}
-function render(s){
-  state=s; const f=document.getElementById('f'); f.innerHTML='';
-  s.callbacks.forEach((c,i)=>{
-    const o=Object.fromEntries((c.output||[]).map(x=>[x.name,x.value]));
-    if(c.type==='TextOutputCallback'||c.type==='SuspendedTextOutputCallback'){const p=document.createElement('p');p.textContent=o.message;f.appendChild(p);return;}
-    if(!c.input) return;
-    const l=document.createElement('label');l.textContent=o.prompt||c.type;f.appendChild(l);
-    let el;
-    if(c.type==='ChoiceCallback'){el=document.createElement('select');(o.choices||[]).forEach((ch,j)=>{const op=document.createElement('option');op.value=j;op.textContent=ch;el.appendChild(op)});}
-    else{el=document.createElement('input');el.type=c.type==='PasswordCallback'?'password':(c.type==='HiddenValueCallback'?'hidden':'text');el.value=c.input[0].value||'';}
-    el.dataset.i=i;f.appendChild(el);
-  });
-  const b=document.createElement('button');b.textContent='Next';f.appendChild(b);
-}
-document.getElementById('f').addEventListener('submit',async e=>{
-  e.preventDefault();
-  document.querySelectorAll('[data-i]').forEach(el=>{const c=state.callbacks[+el.dataset.i];c.input[0].value=el.tagName==='SELECT'?+el.value:el.value;});
-  step(await post(state));
-});
-function step([st,b]){
-  if(b.callbacks){render(b);return;}
-  if(st===200){document.getElementById('m').textContent='Signed in.';if(goto)location.href=goto;return;}
-  document.getElementById('m').textContent=b.message||'Login failure';post(null).then(step);
-}
-post(null).then(step);
-</script>"))))
+  follows `goto` once the session cookie is set. Stands in for the hosted login UI; the realm,
+  journey and resume link come from its own URL."
+  [tenant]
+  (web/html (str/replace (slurp (io/resource "sling/login.html")) "<!--journeys-->" (journey-links (:realms tenant)))))

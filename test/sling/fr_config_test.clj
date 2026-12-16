@@ -110,6 +110,12 @@
       (finally (server/stop! s))))
   (is (thrown-with-msg? Exception #"no realm charlie" (start :realm "charlie"))))
 
+(deftest the-browser-page
+  (is (= "/am/XUI/" (:location (call "GET" "/"))))
+  (let [page (:body (call "GET" "/am/XUI/?realm=/alpha&authIndexValue=%27);alert(1)//"))]
+    (is (str/includes? page "authIndexValue=CustomerLogin") "every journey is a link")
+    (is (not (str/includes? page "alert(1)")) "nothing of the URL is written into the page")))
+
 (deftest what-the-files-hold
   (let [t @(:tenant *srv*)
         config #(:body (call "GET" (str "/openidm/config/" %) :headers bearer))]
