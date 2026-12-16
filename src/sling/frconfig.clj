@@ -9,9 +9,9 @@
     realms/<r>/services/oauth-oidc.json                  which OAuth2 token and claim scripts run
     managed-objects, endpoints, sync/mappings, email-templates   with their script and text files
     esvs/variables, esvs/secrets                         ESVs
-    sync/connectors, sync/rcs, access-config, audit, email-provider, kba, locales,
-    org-privileges, terms-conditions, ui, realms/<r>/password-policy
-                                                         served by /openidm/config, not enforced
+    realms/<r>/password-policy, access-config, cors      enforced (sling.policy, .access)
+    sync/connectors, sync/rcs, audit, email-provider, kba, locales, org-privileges,
+    terms-conditions, ui                                 served by /openidm/config
 
   `load-tenant` returns the same flat map per realm as sling.frodo/load-tenant, plus
   :load-notes {:skipped [folder] :missing [name]}: what was not read and what had no value."
@@ -159,7 +159,7 @@
    "org-privileges" "terms-conditions" "ui"])
 
 (def ^:private read-folders
-  (into #{"realms" "managed-objects" "endpoints" "sync" "email-templates" "esvs"}
+  (into #{"realms" "managed-objects" "endpoints" "sync" "email-templates" "esvs" "cors"}
         (remove #(str/includes? % "/") config-folders)))
 
 (defn- other-services
@@ -207,6 +207,7 @@
              :idm-endpoints endpoints
              :mappings mappings
              :email-templates templates
+             :cors (let [f (io/file root "cors" "cors-config.json")] (when (.isFile f) (config ctx f)))
              :idm-config (merge idm-config (into {} (for [[n t] templates] [(str "emailTemplate/" n) t])))
              :services {:esv variables :secrets secrets :esv-meta esv-meta}
              :load-notes {:skipped (skipped root realm-dir) :missing (vec (sort @missing))}}))))

@@ -20,11 +20,13 @@
   transient copy), the identified user's id to shared `_id`. The login count is kept on the user
   under _meta/loginCount (the real property is not in the docs); retries live in shared
   `<nodeId>.retryCount`."
-  (:require [clojure.string :as str]
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
             [sling.engine :as engine]
             [sling.idm :as idm]
             [sling.log :as log]
-            [sling.oauth :as oauth]))
+            [sling.oauth :as oauth]
+            [sling.policy :as policy]))
 
 (defn- idm-of [tenant] (get-in tenant [:services :idm]))
 
@@ -62,67 +64,100 @@
 
 (defmethod engine/run-node "PageNode" [{:keys [config tenant session all-inputs]}]
   (let [children (:nodes config)
-        by-child (group-by :child all-inputs)]
-    (loop [i 0 s session cbs [] out {:shared {} :transient {}} outcome nil]
+        by-child (group-by :child all-inputs)
+        run (fn [s i given]
+              (let [{:keys [_id nodeType]} (nth children i)]
+                (engine/run-node {:type nodeType :config (get-in tenant [:nodes _id]) :tenant tenant :session s
+                                  :inputs (vec (remove :output given)) :all-inputs (vec given)})))]
+    (loop [i 0 s session done [] out {:shared {} :transient {}} outcome nil]
       (if (= i (count children))
-        (if (seq cbs) (assoc out :callbacks cbs) (assoc out :outcome (or outcome "outcome")))
-        (let [{:keys [_id nodeType]} (nth children i)
-              r (engine/run-node {:type nodeType :config (get-in tenant [:nodes _id]) :tenant tenant :session s
-                                  :inputs (vec (remove :output (get by-child i))) :all-inputs (vec (get by-child i))})
+        (if (some :callbacks done)
+          ;; one field refused brings the whole page back, as the platform shows it
+          (assoc out :callbacks
+                 (vec (for [[i r] (map-indexed vector done)
+                            c (or (:callbacks r) (when (seq all-inputs) (:callbacks (run s i nil))))]
+                        (assoc c :child i))))
+          (assoc out :outcome (or outcome "outcome")))
+        (let [r (run s i (get by-child i))
               s' (-> s (update :shared merge (:shared r)) (update :transient merge (:transient r)))
               out' (-> out (update :shared merge (:shared r)) (update :transient merge (:transient r))
                        (update :props merge (:props r)))]
-          (cond
-            (:error r) r
-            (:callbacks r) (recur (inc i) s' (into cbs (map #(assoc % :child i) (:callbacks r))) out' outcome)
-            :else (recur (inc i) s' cbs out' (:outcome r))))))))
+          (if (:error r)
+            r
+            (recur (inc i) s' (conj done r) out' (if (:callbacks r) outcome (:outcome r)))))))))
 
 ;; ---- collectors ----------------------------------------------------------------------------
 
-(defmethod engine/run-node "ValidatedUsernameNode" [{:keys [config session inputs]}]
-  (let [attr (or (:usernameAttribute config) "userName")]
-    (if (seq inputs)
-      (let [u (str (:value (first inputs)))]
-        {:outcome "outcome" :shared (merge {"username" u} (shared-attrs session {(keyword attr) u}))})
-      {:callbacks [(if (:validateInput config)
-                     {:type "ValidatedCreateUsernameCallback"
-                      :args {:output {:policies {} :failedPolicies [] :validateOnly false :prompt "Username"}}}
+(defn- failed-policies
+  "What the value of `prop` in `obj` fails, as the validated callbacks carry it."
+  [{:keys [tenant session config]} prop obj]
+  (let [type (identity-type tenant session config)
+        store (idm-of tenant)
+        taken? (fn [p v] (boolean (and store (idm/find-by store type p v))))]
+    (vec (for [{:keys [policyRequirements]} (policy/failures tenant type obj [prop] taken?)
+               r policyRequirements]
+           (json/generate-string r)))))
+
+(defn- validated
+  "A callback that shows its property's policies and what the last answer failed."
+  [{:keys [tenant session config]} kind prop failed output]
+  {:type kind
+   :args {:output (merge output {:policies (policy/requirements tenant (identity-type tenant session config) prop)
+                                 :failedPolicies failed :validateOnly false})}})
+
+(defmethod engine/run-node "ValidatedUsernameNode" [{:keys [config session inputs] :as ctx}]
+  (let [attr (keyword (or (:usernameAttribute config) "userName"))
+        check? (:validateInput config)
+        u (str (:value (first inputs)))
+        failed (if (and check? (seq inputs)) (failed-policies ctx attr (assoc (obj-attrs session) attr u)) [])]
+    (if (and (seq inputs) (empty? failed) (not (:validate-only (first inputs))))
+      {:outcome "outcome" :shared (merge {"username" u} (shared-attrs session {attr u}))}
+      {:callbacks [(if check?
+                     (validated ctx "ValidatedCreateUsernameCallback" attr failed {:prompt "Username"})
                      {:type "NameCallback" :args {:prompt "User Name"}})]})))
 
-(defmethod engine/run-node "ValidatedPasswordNode" [{:keys [config session inputs]}]
-  (let [attr (or (:passwordAttribute config) "password")]
-    (if (seq inputs)
-      (let [p (str (:value (first inputs)))]
-        {:outcome "outcome"
-         :transient {"password" p "objectAttributes" (merge (get-in session [:transient "objectAttributes"]) {(keyword attr) p})}})
-      {:callbacks [(if (:validateInput config)
-                     {:type "ValidatedCreatePasswordCallback"
-                      :args {:output {:echoOn false :policies {} :failedPolicies [] :validateOnly false :prompt "Password"}}}
+(defmethod engine/run-node "ValidatedPasswordNode" [{:keys [config session inputs] :as ctx}]
+  (let [attr (keyword (or (:passwordAttribute config) "password"))
+        check? (:validateInput config)
+        p (str (:value (first inputs)))
+        failed (if (and check? (seq inputs))
+                 (failed-policies ctx attr (assoc (merge {:userName (get-in session [:shared "username"])} (obj-attrs session))
+                                                  attr p))
+                 [])]
+    (if (and (seq inputs) (empty? failed) (not (:validate-only (first inputs))))
+      {:outcome "outcome"
+       :transient {"password" p "objectAttributes" (merge (get-in session [:transient "objectAttributes"]) {attr p})}}
+      {:callbacks [(if check?
+                     (validated ctx "ValidatedCreatePasswordCallback" attr failed {:echoOn false :prompt "Password"})
                      {:type "PasswordCallback" :args {:prompt "Password"}})]})))
 
 (defn- schema-type [tenant type pointer]
   (let [path (interleave (repeat :properties) (map keyword (str/split pointer #"/")))]
     (get-in tenant (concat [:managed-schemas type :schema] path [:type]))))
 
-(defmethod engine/run-node "AttributeCollectorNode" [{:keys [config tenant session inputs]}]
+(defmethod engine/run-node "AttributeCollectorNode" [{:keys [config tenant session inputs] :as ctx}]
   (let [type (identity-type tenant session config)
         attrs (:attributesToCollect config)
         kind #(case (schema-type tenant type %) "boolean" :boolean "number" :number :string)]
-    (if (seq inputs)
-      (let [coerce (fn [a v] (case (kind a)
-                               :boolean (contains? #{true "true"} v)
-                               :number (if (number? v) v (parse-double (str v)))
-                               v))
-            collected (reduce (fn [m [a in]] (assoc-in m (map keyword (str/split a #"/")) (coerce a (:value in))))
-                              {} (map vector attrs inputs))]
-        {:outcome "outcome" :shared (shared-attrs session collected)})
-      {:callbacks (vec (for [a attrs]
-                         {:type (case (kind a) :boolean "BooleanAttributeInputCallback"
-                                      :number "NumberAttributeInputCallback" "StringAttributeInputCallback")
-                          :args {:output {:name a :prompt a :required (boolean (:required config)) :policies {}
-                                          :failedPolicies [] :validateOnly false
-                                          :value (get-in (obj-attrs session) (map keyword (str/split a #"/")) "")}
-                                 :default (if (= :boolean (kind a)) false "")}}))})))
+    (let [path (fn [a] (map keyword (str/split a #"/")))
+          coerce (fn [a v] (case (kind a)
+                             :boolean (contains? #{true "true"} v)
+                             :number (if (number? v) v (parse-double (str v)))
+                             v))
+          collected (reduce (fn [m [a in]] (assoc-in m (path a) (coerce a (:value in))))
+                            {} (map vector attrs inputs))
+          failed (when (and (seq inputs) (:validateInputs config))
+                   (into {} (for [a attrs :let [f (failed-policies ctx (keyword a) collected)] :when (seq f)] [a f])))]
+      (if (and (seq inputs) (empty? failed) (not-any? :validate-only inputs))
+        {:outcome "outcome" :shared (shared-attrs session collected)}
+        {:callbacks (vec (for [a attrs]
+                           {:type (case (kind a) :boolean "BooleanAttributeInputCallback"
+                                        :number "NumberAttributeInputCallback" "StringAttributeInputCallback")
+                            :args {:output {:name a :prompt a :required (boolean (:required config))
+                                            :policies (policy/requirements tenant type (keyword a))
+                                            :failedPolicies (get failed a []) :validateOnly false
+                                            :value (get-in (merge (obj-attrs session) collected) (path a) "")}
+                                   :default (if (= :boolean (kind a)) false "")}}))}))))
 
 (defmethod engine/run-node "ChoiceCollectorNode" [{:keys [config inputs]}]
   (let [choices (vec (:choices config))]

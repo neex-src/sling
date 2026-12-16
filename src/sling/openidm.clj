@@ -19,6 +19,7 @@
             [sling.idmscript :as idmscript]
             [sling.log :as log]
             [sling.outside :as outside]
+            [sling.policy :as policy]
             [sling.web :as web])
   (:import (java.security MessageDigest)
            (java.util Base64 UUID)))
@@ -109,11 +110,46 @@
 
 
 
+(defn- verdict
+  "What /openidm/policy says of `obj`'s properties `props`."
+  [env type obj props]
+  (let [taken? (fn [prop v] (some (fn [[id o]] (and (not= id (:_id obj)) (= v (get o prop)))) (get @(:idm env) type)))
+        fs (policy/failures @(:tenant env) type obj props taken?)]
+    {:result (empty? fs) :failedPolicyRequirements fs}))
+
+(defn- refuse-invalid!
+  "Throw IDM's refusal when `obj` fails the policy of one of `props`. Connector objects have none."
+  [env type obj props]
+  (when-not (str/starts-with? type "system/")
+    (let [v (verdict env type obj props)]
+      (when-not (:result v)
+        (throw (ex-info "Policy validation failed" {:code 403 :detail v}))))))
+
+(defn- changed
+  "The properties an update touches. A replacement without a password keeps the old one."
+  [old new]
+  (for [k (distinct (concat (keys old) (keys new)))
+        :when (not (or (#{:_id :_rev} k) (and (= :password k) (not (contains? new k)))))
+        :when (not= (get old k) (get new k))]
+    k))
+
+(defn- policy-action
+  "The validate actions on policy/managed/<type>[/<id>]."
+  [env type id action content]
+  (let [current (when (and id (not= id "*")) (s-read env type id))]
+    (case action
+      "validateObject" (verdict env type (merge current content)
+                                (concat (keys content) (policy/required @(:tenant env) type)))
+      "validateProperty" (let [props (:properties content)]
+                           (verdict env type (merge current (:object content) props) (keys props)))
+      (fail 501 (str "action " action " on policy is not modelled")))))
+
 (defn create [env ctx depth type id content]
   (let [given (or id (:_id content))
         id (or given (str (UUID/randomUUID)))
         _ (when (and given (s-read env type given)) (fail 412 (str "managed/" type "/" given " already exists")))
         obj (assoc content :_id id)
+        _ (refuse-invalid! env type obj (concat (keys content) (policy/required @(:tenant env) type)))
         obj (or (:object (trigger env ctx depth type "onCreate" {:object obj :newObject obj})) obj)
         _ (trigger env ctx depth type "onValidate" {:object obj :value obj})
         saved (s-create! env type (assoc obj :_id id))
@@ -127,6 +163,7 @@
     (or (:object (trigger env ctx depth type "onRead" {:object o})) o)))
 
 (defn- write [env ctx depth type id old new]
+  (refuse-invalid! env type new (changed old new))
   (let [obj (or (:object (trigger env ctx depth type "onUpdate" {:object new :oldObject old :newObject new})) new)
         _ (trigger env ctx depth type "onValidate" {:object obj :value obj})
         saved (s-replace! env type id obj)]
@@ -350,6 +387,8 @@
       "endpoint" (endpoint env ctx depth a {:method "action" :action action :content content
                                             :additionalParameters (or params {}) :resourcePath (or rest "")})
       "recon" (recon env ctx (or (:mapping params) (:mapping content)))
+      "policy" (let [[type id] (str/split (str rest) #"/")]
+                 (policy-action env type id action content))
       (fail 501 (str "action " action " on " resource " is not modelled")))))
 
 ;; ---- the dispatcher scripts call ------------------------------------------------------------
@@ -402,7 +441,7 @@
 
 ;; ---- REST ----------------------------------------------------------------------------------
 
-(defn- rest-method
+(defn rest-method
   "The IDM request method a REST call stands for."
   [req]
   (let [m (:method req) a (web/param req "_action")]
@@ -414,6 +453,13 @@
       (= m "PUT") "update"
       (= m "PATCH") "patch"
       (= m "DELETE") "delete")))
+
+(defn- refused
+  "A failed request as IDM reports it."
+  [e status]
+  (let [{:keys [code detail]} (ex-data e)
+        r (web/error (or code status) (ex-message e))]
+    (cond-> r detail (assoc-in [:body :detail] detail))))
 
 (defn handle-endpoint
   "/openidm/endpoint/<name>[/<path>] over REST."
@@ -430,7 +476,7 @@
                                        (= method "patch") (assoc :patchOperations body)
                                        (#{"update" "patch" "delete"} method) (assoc :revision (web/header req "if-match"))))]
       (web/json 200 (if (and (= method "query") (sequential? v)) {:result v :resultCount (count v)} v)))
-    (catch clojure.lang.ExceptionInfo e (web/error (or (:code (ex-data e)) 500) (ex-message e)))))
+    (catch clojure.lang.ExceptionInfo e (refused e 500))))
 
 (defn handle-managed
   "/openidm/managed/<type>[/<id>] over REST, triggers included."
@@ -455,7 +501,19 @@
                           (web/error 501 (str "action " (web/param req "_action") " is not modelled")))
         ["delete" true] (out 200 (delete-obj env ctx 0 type id))
         (web/error 405 (str (:method req) (when id (str " on one object")))))
-      (catch clojure.lang.ExceptionInfo e (web/error (or (:code (ex-data e)) 400) (ex-message e))))))
+      (catch clojure.lang.ExceptionInfo e (refused e 400)))))
+
+(defn handle-policy
+  "/openidm/policy/managed/<type>[/<id>]: what the properties ask for, and the validate actions."
+  [env req type id]
+  (try
+    (let [t @(:tenant env)]
+      (case (:method req)
+        "GET" (web/json 200 {:resource (str "managed/" type "/" (or id "*"))
+                             :properties (mapv #(policy/requirements t type %) (policy/properties t type))})
+        "POST" (web/json 200 (policy-action env type id (web/param req "_action") (web/json-body req)))
+        (web/error 405 (str (:method req) " on policy"))))
+    (catch clojure.lang.ExceptionInfo e (refused e 400))))
 
 ;; ---- configuration (/openidm/config) -------------------------------------------------------
 

@@ -126,7 +126,7 @@
     (is (= "Sign in" (get-in (config "uilocale/en") [:login :login :title])))
     (is (= "http://app.example.test/callback"
            (first (get-in t [:realms "alpha" :clients "orders-service" :coreOAuth2ClientConfig :redirectionUris]))))
-    (is (= {:skipped ["cors" "realms/*/services"] :missing ["ESV_TENANT_URL"]} (:load-notes t))))
+    (is (= {:skipped ["realms/*/services"] :missing ["ESV_TENANT_URL"]} (:load-notes t))))
   (testing "a managed object's script file runs"
     (call "PUT" "/openidm/managed/alpha_user/u1" :headers (assoc bearer "If-None-Match" "*")
           :body {:userName "uma"})
@@ -224,3 +224,94 @@
       (is (= 400 (:status r)))
       (is (= "invalid_request" (get-in r [:body :error])))
       (is (= "asked to fail" (get-in r [:body :error_description]))))))
+
+(deftest the-password-policy-holds-everywhere
+  (swap! (:tenant *srv*)
+         (fn [t]
+           (-> t
+               (assoc-in [:idm-config "fieldPolicy/alpha_user" :validator]
+                         [{:type "length-based" :enabled true :minPasswordLength 10}
+                          {:type "character-set" :enabled true :characterSet ["1:0123456789" "0:!?#"] :minCharacterSets 1}
+                          {:type "repeated-characters" :enabled true :maxConsecutiveLength 2}
+                          {:type "attribute-value" :enabled true :checkSubstrings true :minSubstringLength 5}
+                          {:type "unique-characters" :enabled false :minUniqueCharacters 50}])
+               (assoc-in [:managed-schemas "alpha_user" :schema :properties :userName :policies] [{:policyId "unique"}]))))
+  (let [create #(call "POST" "/openidm/managed/alpha_user?_action=create" :headers bearer
+                      :body {:userName %1 :password %2})
+        broken (fn [r] (for [p (get-in r [:body :detail :failedPolicyRequirements]), q (:policyRequirements p)]
+                         [(:property p) (:policyRequirement q)]))]
+    (testing "over REST"
+      (let [r (create "vasile" "vasile111")]
+        (is (= 403 (:status r)))
+        (is (= #{["password" "LENGTH_BASED"] ["password" "REPEATED_CHARACTERS"] ["password" "ATTRIBUTE_VALUE"]}
+               (set (broken r)))))
+      (is (= 201 (:status (create "vasile" "Long-enough-42"))))
+      (is (= [["userName" "UNIQUE"]] (vec (broken (create "vasile" "Long-enough-42")))))
+      (is (= {:result false
+              :failedPolicyRequirements [{:property "password"
+                                          :policyRequirements [{:policyRequirement "CHARACTER_SET"}]}]}
+             (-> (call "POST" "/openidm/policy/managed/alpha_user/*?_action=validateProperty" :headers bearer
+                       :body {:object {} :properties {:password "no-digits-here"}})
+                 :body
+                 (update-in [:failedPolicyRequirements 0 :policyRequirements] (fn [rs] (mapv #(dissoc % :params) rs)))
+                 (update :failedPolicyRequirements vec))))
+      (is (some #{"LENGTH_BASED"}
+                (->> (call "GET" "/openidm/policy/managed/alpha_user/*" :headers bearer) :body :properties
+                     (filter #(= "password" (:name %))) first :policyRequirements)))))
+  (testing "in a journey, a refused password brings the whole page back"
+    (add-journey! "Register" [["PageNode" {:nodes [{:_id "u1" :nodeType "ValidatedUsernameNode"}
+                                                   {:_id "p1" :nodeType "ValidatedPasswordNode"}]}]]
+                  engine/success-id)
+    (swap! (:tenant *srv*) update-in [:realms "alpha" :nodes] merge
+           {"u1" {:validateInput true} "p1" {:validateInput true}})
+    (let [path "/am/json/realms/root/realms/alpha/authenticate?authIndexType=service&authIndexValue=Register"
+          send (fn [asked user password]
+                 (call "POST" path
+                       :body (-> (:body asked)
+                                 (assoc-in [:callbacks 0 :input 0 :value] user)
+                                 (assoc-in [:callbacks 1 :input 0 :value] password))))
+          page (call "POST" path)
+          refused (send page "doina" "short")]
+      (is (= ["ValidatedCreateUsernameCallback" "ValidatedCreatePasswordCallback"]
+             (map :type (get-in refused [:body :callbacks]))))
+      (is (= "LENGTH_BASED"
+             (-> (->> (get-in refused [:body :callbacks 1 :output]) (filter #(= "failedPolicies" (:name %))) first :value first)
+                 (json/parse-string true) :policyRequirement)))
+      (is (string? (get-in (send refused "doina" "Long-enough-42") [:body :tokenId]))))))
+
+(deftest access-rules-hold-end-users-and-the-unknown
+  (let [cookie {"Cookie" (first (str/split (:cookie (login "alpha" "ana" "ana-pw")) #";"))}
+        ana (:_id (idm/find-by (:idm *srv*) "alpha_user" :userName "ana"))
+        _ (idm/create! (:idm *srv*) "alpha_user" {:_id "other" :userName "other"})
+        status #(:status (call "GET" % :headers cookie))]
+    (is (= 200 (status "/openidm/endpoint/profile/ana")) "the export's rule")
+    (is (= 403 (status (str "/openidm/managed/alpha_user/" ana))))
+    (swap! (:tenant *srv*) update-in [:idm-config "access" :configs] conj
+           {:pattern "managed/alpha_user/*" :roles "internal/role/openidm-authorized" :methods "read"
+            :customAuthz "ownDataOnly()"}
+           {:pattern "policy/*" :roles "*" :methods "read"})
+    (is (= 200 (status (str "/openidm/managed/alpha_user/" ana))))
+    (is (= 403 (status "/openidm/managed/alpha_user/other")))
+    (is (= 200 (status "/openidm/policy/managed/alpha_user")))
+    (is (= 200 (:status (call "GET" "/openidm/policy/managed/alpha_user"))) "a rule for anyone")
+    (is (= 401 (:status (call "GET" "/openidm/managed/alpha_user/other"))))
+    (is (= 200 (:status (call "GET" "/openidm/managed/alpha_user/other" :headers bearer))) "administrators are not held")))
+
+(deftest the-exports-cors-origins-and-theme
+  (swap! (:tenant *srv*) assoc :cors {:services [{:acceptedOrigins ["https://shop.example.test"]}]})
+  (let [preflight (fn [origin]
+                    (.statusCode (.send http (-> (HttpRequest/newBuilder (URI. (str (get-in *srv* [:opts :public-url]) "/am/json/serverinfo/*")))
+                                                 (.method "OPTIONS" (HttpRequest$BodyPublishers/noBody))
+                                                 (.header "origin" origin)
+                                                 (.header "access-control-request-method" "POST")
+                                                 (.build))
+                                        (HttpResponse$BodyHandlers/ofString))))]
+    (is (= 204 (preflight "https://shop.example.test")))
+    (is (= 403 (preflight "https://evil.example.test"))))
+  (swap! (:tenant *srv*) assoc-in [:idm-config "ui/themerealm"]
+         {:realm {:alpha [{:isDefault true :primaryColor "#123456" :logo {:en "https://shop.example.test/logo.png"}
+                           :backgroundColor "</style><script>"}]}})
+  (let [page (:body (call "GET" "/am/XUI/?realm=/alpha"))]
+    (is (str/includes? page "button{background:#123456"))
+    (is (str/includes? page "<img src=\"https://shop.example.test/logo.png\""))
+    (is (not (str/includes? page "</style><script>")))))

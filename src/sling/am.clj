@@ -112,9 +112,34 @@
                                (web/url-encode j) "\">" (html-text j) "</a>")))
           "</p>"))))
 
+(defn- theme
+  "The realm's theme for this journey in the export: the one linked to it, else the default one."
+  [tenant realm journey]
+  (let [themes (get-in tenant [:idm-config "ui/themerealm" :realm (keyword realm)])]
+    (or (first (filter #(some #{journey} (:linkedTrees %)) themes))
+        (first (filter :isDefault themes))
+        (first themes))))
+
+(defn- theme-html
+  "Its colours and logo. Values are written into the page, so only plain colours and URLs pass."
+  [{:keys [primaryColor backgroundColor backgroundImage buttonRounded logo]}]
+  (let [text (fn [x] (str (if (map? x) (or (:en x) (first (vals x))) x)))
+        colour (fn [x] (re-matches #"#[0-9a-fA-F]{3,8}|[a-z]+|rgba?\([0-9., %]+\)" (text x)))
+        url (fn [x] (re-matches #"https?://[^\s\"'<>()\\]+" (text x)))]
+    (str "<style>"
+         (when-let [c (colour backgroundColor)] (str "body{background-color:" c "}"))
+         (when-let [u (url backgroundImage)] (str "body{background-image:url(\"" u "\");background-size:cover}"))
+         (when-let [c (colour primaryColor)] (str "button{background:" c ";color:#fff;border:0}"))
+         (when (number? buttonRounded) (str "button{border-radius:" buttonRounded "px}"))
+         "</style>"
+         (when-let [u (url logo)] (str "<img src=\"" u "\" alt=\"\" style=\"max-width:100%;max-height:4rem\">")))))
+
 (defn login-page
   "A plain page that runs a journey through /authenticate, one round of callbacks at a time, and
   follows `goto` once the session cookie is set. Stands in for the hosted login UI; the realm,
   journey and resume link come from its own URL."
-  [tenant]
-  (web/html (str/replace (slurp (io/resource "sling/login.html")) "<!--journeys-->" (journey-links (:realms tenant)))))
+  [tenant realm journey]
+  (let [realm (or (not-empty (str/replace (str realm) #"^/" "")) (:realm tenant))]
+    (web/html (-> (slurp (io/resource "sling/login.html"))
+                  (str/replace "<!--theme-->" (theme-html (theme tenant realm journey)))
+                  (str/replace "<!--journeys-->" (journey-links (:realms tenant)))))))
