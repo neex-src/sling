@@ -1,0 +1,10 @@
+{
+  "name": "alpha_user",
+  "onCreate": {
+    "file": "alpha_user.onCreate.js",
+    "type": "text/javascript"
+  },
+  "schema": {
+    "properties": {}
+  }
+}

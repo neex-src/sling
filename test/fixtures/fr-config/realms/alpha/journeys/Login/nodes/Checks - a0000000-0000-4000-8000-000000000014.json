@@ -1,0 +1,12 @@
+{
+  "_id": "a0000000-0000-4000-8000-000000000014",
+  "_type": {
+    "_id": "ScriptedDecisionNode",
+    "name": "Checks"
+  },
+  "outcomes": [
+    "true",
+    "false"
+  ],
+  "script": "a0000000-0000-4000-8000-000000000100"
+}

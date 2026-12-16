@@ -1,0 +1,15 @@
+{
+  "_id": "emailTemplate/welcome",
+  "enabled": true,
+  "message": {
+    "en": {
+      "file": "welcome.en.md"
+    }
+  },
+  "styles": {
+    "file": "welcome.css"
+  },
+  "subject": {
+    "en": "Welcome"
+  }
+}

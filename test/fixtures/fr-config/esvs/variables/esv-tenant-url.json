@@ -1,0 +1,6 @@
+{
+  "_id": "esv-tenant-url",
+  "description": "",
+  "expressionType": "string",
+  "valueBase64": "${ESV_TENANT_URL}"
+}

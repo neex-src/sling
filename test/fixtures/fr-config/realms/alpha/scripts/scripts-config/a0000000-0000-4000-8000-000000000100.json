@@ -1,0 +1,10 @@
+{
+  "_id": "a0000000-0000-4000-8000-000000000100",
+  "context": "AUTHENTICATION_TREE_DECISION_NODE",
+  "evaluatorVersion": "2.0",
+  "language": "JAVASCRIPT",
+  "name": "checks",
+  "script": {
+    "file": "scripts-content/AUTHENTICATION_TREE_DECISION_NODE/checks.js"
+  }
+}

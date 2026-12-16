@@ -111,7 +111,7 @@
               (engine/start t journey {:headers (:headers req) :parameters (:query req) :cookies (web/cookies req)}))
         dbg (when debug? {:_sling {:reason (:reason res) :trace (get-in res [:session :trace])
                                         :sessionProperties (get-in res [:session :props])}})]
-    (when (and (:authId in) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
+    (when (and (:authId in) (waiting (:authId in)) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
     (case (:status res)
       :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id])) (assoc (:session res) :realm realm))
                      (web/json 200 (merge {:authId (str (UUID/randomUUID)) :callbacks (:callbacks res)} dbg)))

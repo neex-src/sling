@@ -1,0 +1,7 @@
+;; What the fr-config fixture does not carry: who exists, what the outside services answer, and
+;; where the connector's scripts and database are.
+{:users {"ana" {:password "ana-pw" :attrs {"mail" ["ana@example.test"]}}
+         "bo"  {:password "bo-pw" :realm "bravo" :attrs {"mail" ["bo@example.test"]}}}
+ :http [{:match "https://risk.example.test/score*" :response {:status 200 :body {:score 12}}}]
+ :connectors {"HRDB" {:scriptRoots ["test/fixtures/connectors/hrdb"] :url "jdbc:postgresql://127.0.0.1:15432/hr"
+                      :driverClassName "org.postgresql.Driver" :username "hr" :password "hr" :validationQuery "SELECT 1"}}}

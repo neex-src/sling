@@ -33,7 +33,9 @@
     (catch Exception e
       {:status 599 :statusText "sling: passthrough failed" :headers {} :body (str "passthrough to " uri " failed: " e)})))
 
-(defn- shown-url [uri]
+(defn- shown-url
+  "The URL as the log has it: without the query string, which may carry keys."
+  [uri]
   (first (str/split uri #"\?" 2)))
 
 (defn- self-url
