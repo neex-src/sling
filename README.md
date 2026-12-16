@@ -1,0 +1,107 @@
+# sling
+
+All the code here is written by AI (Claude Code) and has not been reviewed.
+
+A fake Ping Identity cloud tenant (PingOne Advanced Identity Cloud, formerly ForgeRock Identity
+Cloud), running locally on one port.
+
+It serves the URLs of the real tenant: login journeys, OAuth2 and OIDC tokens, IDM users,
+environment variables and secrets. Point a service, a Lambda or a browser at its base URL.
+Mails, SMS and one-time codes are not sent; they go to an outbox you can read.
+
+It runs a fr-config-manager folder or a Frodo export. Not everything of the real tenant is there:
+`bb coverage <dir>` shows what of your configuration runs.
+
+## What you need
+
+- Java 21 or newer, the Clojure CLI and bb
+- Podman, only for the container image and the HR database fixture
+
+On a Mac:
+
+    brew install --cask temurin@21
+    brew install clojure/tools/clojure borkdude/brew/babashka
+
+## Run your fr-config-manager folder
+
+The folder is the one that holds `realms/`. It is only read, never written.
+
+1. See what runs, without starting anything:
+
+       bb coverage <env folder>
+
+   `RUNS` means nothing is missing that this check can see, not that the journey works. The end of
+   the output lists the values it did not find. `${NAME}` comes from the folder's `.env` or from
+   the environment.
+
+2. Write `users.edn`. A config folder holds no users:
+
+   ```clojure
+   {:users {"me" {:password "me-pw" :attrs {"mail" ["me@example.test"]}}}  ; add :realm "bravo" for that realm
+    :esv {"esv.name.of.tenant.url" "http://localhost:8080"}                 ; an ESV that holds the tenant's address
+    :passthrough ["https://dev.example.test/"]                              ; outside calls that may really be made
+    :http [{:match "https://risk.example.test/*"                            ; canned answers for the others
+            :response {:status 200 :body {:score 12}}}]
+    :login-origin "http://localhost:4200"}                                  ; your own login UI, run locally
+   ```
+
+   Leave out what you do not need. An outside call that matches neither `:passthrough` nor `:http`
+   gets a 599.
+
+3. Start:
+
+       bb serve --fr-config <env folder> --services users.edn --public-url http://localhost:8080
+
+4. Open `http://localhost:8080/am/XUI/?realm=/alpha&authIndexType=service&authIndexValue=<journey>`.
+
+## A browser app with a dev proxy
+
+If the app's dev server sends `/am` to a mock server, point those proxy entries at
+`http://127.0.0.1:8080` and leave the other entries on the mock. Start sling with the app's own
+address as `--public-url`, for example `http://localhost:4200`.
+
+## Start
+
+    bb serve                          # http://127.0.0.1:8080, the tenant in tenant/
+    bb serve 8090                     # on another port
+    bb serve --fr-config <env folder> # a fr-config-manager folder
+    bb serve --frodo <export-dir>     # a Frodo export of a real tenant
+
+More options: `--services <edn>`, `--realm alpha,bravo`, `--modules oauth,idm` (only some parts),
+`--bind 0.0.0.0 --public-url <url>` (for containers), `--token-format jwt|opaque`,
+`--write true` (changes go back into the Frodo export files).
+
+## What it serves
+
+| part     | URLs |
+|----------|------|
+| journeys | `/am/json/realms/.../authenticate`, the trees, nodes and scripts |
+| oauth    | `/am/oauth2/...` |
+| idm      | `/openidm/managed/...`, endpoints, connectors, recon, config |
+| am       | server info, sessions, the login page, `/am/UI/Logout`, `/sling/outbox` (mails, SMS, codes, resume links), `/sling/sync` |
+| esv      | `/environment/variables`, `/environment/secrets` |
+
+A call into a part that is off answers 404 with the name of the part. `X-Sling-Debug: true` on
+`/authenticate` returns the reason and the trace of the nodes.
+
+## Other commands
+
+    bb test                  # the tests
+    bb demo                  # the test fr-config folder in the browser
+    bb image                 # container image localhost/sling:<VERSION>
+    bb coverage <dir>        # what of a configuration runs here, and what blocks the rest
+    bb deploy --base URL --token T [--dry-run]    # put tenant/ onto a tenant API
+    bb login --base URL --user U --password P     # log in like a client would
+    bb hrdb:up / bb hrdb:down                     # the HR database (Postgres in Podman)
+
+## What it does on your machine
+
+- Listens on 127.0.0.1 (unless you pass `--bind`).
+- Reads the tenant from `tenant/`, a fr-config-manager folder or a Frodo export. With `tenant/`,
+  journeys, nodes and scripts changed through the API are written back, so `git diff` shows them.
+  Other changes stay in memory.
+- Journeys and endpoints call out only to the URLs in `:passthrough`. A connector's scripts are
+  not limited by it: they reach whatever they are written to reach, a database or a service.
+- `bb deploy` and `bb login` call the URL you give them.
+- Downloads: the first run gets the dependencies from Maven Central and Clojars, `bb image` and
+  `bb hrdb:up` pull images from Docker Hub.
