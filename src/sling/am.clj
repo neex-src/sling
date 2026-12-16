@@ -11,6 +11,8 @@
   {tokenId {:username :user-id :user :realm :props :auth-time}}."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [sling.jwt :as jwt]
+            [sling.store :as store]
             [sling.web :as web])
   (:import (java.util Base64)))
 
@@ -30,11 +32,47 @@
 
 (defn- universal-id [realm user-id] (str "id=" user-id ",ou=user,o=" realm ",ou=services,ou=am-config"))
 
-(defn sessions [{:keys [sso opts]} req realm]
+(defn- session-limits
+  "Seconds a session of `realm` may last and sit idle, nil = no limit."
+  [tenant realm]
+  (let [{:keys [maxSessionTime maxIdleTime]} (get-in (store/in-realm tenant realm) [:session-service :dynamic])]
+    {:max (some-> maxSessionTime (* 60)) :idle (some-> maxIdleTime (* 60))}))
+
+(defn live-session
+  "The SSO session `id` while the realm's session service lets it live, else nil."
+  [{:keys [sso tenant]} id]
+  (when-let [s (get @sso id)]
+    (let [{:keys [max idle]} (session-limits @tenant (:realm s))
+          now (jwt/now)]
+      (if (or (and max (> now (+ (:auth-time s) max)))
+              (and idle (> now (+ (:last-seen s (:auth-time s)) idle))))
+        (do (swap! sso dissoc id) nil)
+        (do (swap! sso (fn [m] (cond-> m (contains? m id) (assoc-in [id :last-seen] now)))) s)))))
+
+(defn- allowed-goto?
+  "Whether the realm's validation service lets a sign-in go on to `goto`. Paths on the tenant
+  itself always may; without a validation service everything may."
+  [{:keys [opts tenant]} realm goto]
+  (let [patterns (get-in (store/in-realm @tenant realm) [:validation-service :validGotoDestinations])
+        pattern (fn [p] (re-pattern (str/join ".*" (map #(java.util.regex.Pattern/quote %) (str/split p #"\*" -1)))))]
+    (boolean (or (nil? patterns)
+                 (re-matches #"/(?![/\\]).*" goto)
+                 (str/starts-with? goto (str (:public-url opts) "/"))
+                 (some #(re-matches (pattern %) goto) patterns)))))
+
+(defn users
+  "validateGoto, which the login page asks before it follows `goto`."
+  [srv req realm]
+  (if (= "validateGoto" (web/param req "_action"))
+    (let [goto (str (:goto (web/json-body req)))]
+      (web/json 200 {:successURL (if (allowed-goto? srv realm goto) goto (str "/enduser/?realm=/" realm))}))
+    (web/error 400 (str "unknown _action " (pr-str (web/param req "_action"))))))
+
+(defn sessions [{:keys [sso tenant opts] :as srv} req realm]
   (let [action (web/param req "_action")
         id (or (:tokenId (web/json-body req)) (web/header req (:cookie-name opts))
                (get (web/cookies req) (:cookie-name opts)))
-        s (get @sso id)]
+        s (live-session srv id)]
     (case action
       "validate" (web/json 200 (if s
                                  {:valid true :sessionUid id :uid (:user-id s) :realm (str "/" (:realm s))}
@@ -42,8 +80,10 @@
       "getSessionInfo" (if s
                          (web/json 200 {:username (:username s) :universalId (universal-id (:realm s) (:user-id s))
                                         :realm (str "/" (:realm s)) :latestAccessTime (str (java.time.Instant/now))
-                                        :maxIdleExpirationTime (str (.plusSeconds (java.time.Instant/now) 1800))
-                                        :maxSessionExpirationTime (str (.plusSeconds (java.time.Instant/ofEpochSecond (:auth-time s)) 43200))
+                                        :maxIdleExpirationTime (str (.plusSeconds (java.time.Instant/now)
+                                                                                   (or (:idle (session-limits @tenant (:realm s))) 1800)))
+                                        :maxSessionExpirationTime (str (.plusSeconds (java.time.Instant/ofEpochSecond (:auth-time s))
+                                                                                     (or (:max (session-limits @tenant (:realm s))) 43200)))
                                         :properties (or (:props s) {})})
                          (web/error 401 "Invalid session"))
       "logout" (if s

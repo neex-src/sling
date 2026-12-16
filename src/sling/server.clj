@@ -58,7 +58,7 @@
     (boolean (or (and tok (= tok (get-in srv [:opts :dev-token])))
                  (contains? (oauth/scopes-of claims) scope)
                  (oauth/sso-session srv req)
-                 (some-> (web/header req "iplanetdirectorypro") (#(get @(:sso srv) %)))))))
+                 (some->> (web/header req "iplanetdirectorypro") (am/live-session srv))))))
 
 (defn- caller
   "Who is asking /openidm: {:admin true} (dev token, service account, a client's own token), a
@@ -67,7 +67,7 @@
   (let [tok (web/bearer req)
         claims (some->> tok (oauth/token-claims srv))
         sso (or (oauth/sso-session srv req)
-                (some->> (web/header req "iplanetdirectorypro") (get @(:sso srv))))
+                (some->> (web/header req "iplanetdirectorypro") (am/live-session srv)))
         user (fn [realm id]
                (let [realm (store/realm-of @(:tenant srv) realm)]
                  {:id id :realm realm
@@ -283,6 +283,7 @@
     [[#"^/am/json/serverinfo/([^/]+)$" :am :serverinfo]
      [(re-pattern (str pre "authenticate$")) :journeys :authenticate]
      [(re-pattern (str pre "sessions/?$")) :am :sessions]
+     [(re-pattern (str pre "users/?$")) :am :users]
      [(re-pattern (str tre "trees(?:/([^/]+))?$")) :journeys :trees]
      [(re-pattern (str tre "nodes/([^/]+)(?:/([0-9.]+))?/([^/]+)$")) :journeys :nodes]
      [(re-pattern (str pre "realm-config/(federation/circlesoftrust|saml2|services/SocialIdentityProviders)$")) :journeys :empty]
@@ -301,7 +302,7 @@
      [#"^/sling/outbox$" :am :outbox]
      [#"^/environment/(variables|secrets)(?:/([^/]+))?$" :esv :env]]))
 
-(def ^:private realm-kinds #{:authenticate :sessions :trees :nodes :scripts :oauth})
+(def ^:private realm-kinds #{:authenticate :sessions :users :trees :nodes :scripts :oauth})
 
 (defn handle
   "One request map in, one response map out. Exposed so tests can skip the socket."
@@ -324,6 +325,7 @@
             :serverinfo (if-let [i (am/serverinfo srv (second m))] (web/json 200 i) (web/error 404 "no such serverinfo"))
             :authenticate (authenticate srv req r)
             :sessions (am/sessions srv req r)
+            :users (am/users srv req r)
             (:trees :nodes :scripts) (if (allowed? srv req "fr:am:*")
                                        (manage srv req r kind (vec (drop 2 m)))
                                        (deny srv req))

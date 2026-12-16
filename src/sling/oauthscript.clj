@@ -17,7 +17,7 @@
   "Exports wrap some values as {:inherited false :value x}; take x either way."
   [x] (if (and (map? x) (contains? x :value)) (:value x) x))
 
-(defn- setting
+(defn setting
   "The value of `k` wherever the service JSON keeps it (the sections differ between versions)."
   [config k]
   (some (fn [x] (when (and (map? x) (contains? x k)) (v (get x k))))

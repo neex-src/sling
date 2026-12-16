@@ -187,7 +187,11 @@ async function step([status, b]) {
 }
 
 async function signedIn(tokenId) {
-  if (q.get('goto')) { location.href = q.get('goto'); return; }
+  if (q.get('goto')) {
+    const [, checked] = await post(am + 'users?_action=validateGoto', { goto: q.get('goto') });
+    location.href = checked.successURL || q.get('goto');
+    return;
+  }
   const [, info] = await post(am + 'sessions?_action=getSessionInfo', { tokenId });
   const logout = el('button', { type: 'button', textContent: 'Log out', onclick: async () => {
     await post(am + 'sessions?_action=logout', { tokenId });

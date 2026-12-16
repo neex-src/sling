@@ -24,6 +24,7 @@
   with :clients in services.edn, which is where secrets live, since exports never carry them."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
+            [sling.am :as am]
             [sling.engine :as engine]
             [sling.idm :as idm]
             [sling.jwt :as jwt]
@@ -168,6 +169,12 @@
     (:claims (or-refuse (oauthscript/claims t id ctx)))
     (user-claims (:user ctx) (:scope (:token ctx)))))
 
+(defn- lifetime
+  "Seconds the realm's OAuth2 provider gives `k`, or nil."
+  [t k]
+  (let [n (oauthscript/setting (:oauth2 t) k)]
+    (when (and (number? n) (pos? n)) n)))
+
 (defn- issue
   "Mint tokens for a grant. g: {:client c :realm r :sub s :subname n :scope [..] :grant str
   :auth-time t :nonce n :user obj :session props :session-id id :req request :refresh? bool
@@ -175,7 +182,8 @@
   [{:keys [key tokens opts] :as srv} {:keys [client realm sub subname scope grant auth-time nonce user session
                                              refresh? no-scripts?] :as g}]
   (let [now (jwt/now)
-        ttl (or (:access-ttl client) (:access-ttl opts) 3600)
+        t (tenant-of srv realm)
+        ttl (or (:access-ttl client) (:access-ttl opts) (lifetime t :accessTokenLifetime) 3600)
         iss (issuer srv realm)
         grant-id (rand-id)
         defaults {:sub sub :cts "OAUTH2_STATELESS_GRANT" :auth_level 0 :auditTrackingId (str (UUID/randomUUID))
@@ -183,7 +191,6 @@
                   :client_id (:id client) :aud (:id client) :nbf now :grant_type grant :scope scope
                   :auth_time (or auth-time now) :realm (str "/" (or realm "root")) :exp (+ now ttl) :iat now
                   :expires_in ttl :jti (rand-id)}
-        t (tenant-of srv realm)
         provider (when-not no-scripts? (oauthscript/provider t client))
         ctx (delay (script-context srv realm client g defaults))
         changed (when-let [id (:access-token-script provider)]
@@ -205,7 +212,8 @@
                              (when nonce {:nonce nonce}))))]
     (swap! tokens assoc at {:kind :access :claims claims :custom (keys (:fields changed))})
     (when rt (swap! tokens assoc rt {:kind :refresh :grant (dissoc (assoc claims :user user :session session) :jti)
-                                     :grant-id grant-id}))
+                                     :grant-id grant-id
+                                     :until (some-> (lifetime t :refreshTokenLifetime) (+ now))}))
     (cond-> (merge (:extra changed)
                    {:access_token at :scope (str/join " " scope) :token_type "Bearer" :expires_in (:expires_in claims)})
       rt (assoc :refresh_token rt)
@@ -286,8 +294,9 @@
 
 (defn- refresh-grant [{:keys [tokens] :as srv} realm client req]
   (let [rt (web/form1 req "refresh_token")
-        {:keys [kind grant]} (get @tokens rt)]
+        {:keys [kind grant until]} (get @tokens rt)]
     (if (and (= kind :refresh) (= (:client_id grant) (:id client)) (issued-in? grant realm)
+             (or (nil? until) (< (jwt/now) until))
              (contains? (first (swap-vals! tokens dissoc rt)) rt))
       (let [scope (or (grant-scope (:scope grant) (:scope grant) (web/form1 req "scope")) (:scope grant))]
         (web/json 200 (issue srv {:client client :realm realm :sub (:sub grant) :subname (:subname grant)
@@ -369,9 +378,9 @@
 
 ;; ---- authorize -----------------------------------------------------------------------------
 
-(defn sso-session [{:keys [sso opts]} req]
+(defn sso-session [{:keys [opts] :as srv} req]
   (let [id (or (get (web/cookies req) (:cookie-name opts)) (web/header req (:cookie-name opts)))]
-    (when-let [s (get @sso id)] (assoc s :tokenId id))))
+    (when-let [s (am/live-session srv id)] (assoc s :tokenId id))))
 
 (defn- authorize [{:keys [codes opts] :as srv} realm req]
   (let [p #(web/form1 req %)
@@ -407,7 +416,7 @@
                                      :user (:user session) :auth-time (:auth-time session) :nonce (p "nonce")
                                      :session (:props session) :session-id (:tokenId session)
                                      :challenge (p "code_challenge") :method (p "code_challenge_method")
-                                     :exp (+ (jwt/now) 120)})
+                                     :exp (+ (jwt/now) (or (lifetime (tenant-of srv realm) :codeLifetime) 120))})
             (back {:code code})))
         (back {:error "invalid_scope" :error_description "Unknown/invalid scope(s)"})))))
 
