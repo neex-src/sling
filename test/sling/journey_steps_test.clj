@@ -73,7 +73,7 @@
         provide (fn [src] (step (tenant :scripts (:scripts (script src))) "ConfigProviderNode"
                                 {:script "s" :nodeType "AnonymousUserNode"} :shared {"who" "guest7"}))]
     (is (= {"username" "guest7"} (:shared (provide "config = {anonymousUserName: nodeState.get('who')};"))))
-    (is (= "CONFIGURATION_FAILURE" (:outcome (provide "nodeState.get('who');"))))))
+    (is (= "CONFIGURATION_FAILED" (:outcome (provide "nodeState.get('who');"))))))
 
 (deftest federation-stand-in
   (let [t (tenant)
@@ -95,6 +95,18 @@
     (step t "DeviceSaveNode" {} :shared (merge ana seen))
     (is (= "true" (match seen)))
     (is (= "false" (match (assoc-in seen ["forgeRock.device.profile" "metadata" "platform" "platform"] "win"))))
+    (testing "tolerances"
+      (let [other (assoc-in seen ["forgeRock.device.profile" "metadata" "platform" "platform"] "win")
+            with #(:outcome (step t "DeviceMatchNode" %1 :shared (merge ana %2)))]
+        (is (= "true" (with {:acceptableVariance 1} other)))
+        (is (= "true" (with {:expiration 30} seen)))
+        (swap! (get-in t [:services :idm]) update-in ["alpha_user" (:_id (user t)) :_meta :deviceProfiles 0 :lastSelectedDate]
+               - (* 31 86400000))
+        (is (= "unknownDevice" (with {:expiration 30} seen)))))
+    (testing "a match script of the tenant's own"
+      (let [t (assoc t :scripts {"m" {:meta {:name "match" :evaluatorVersion "1.0" :language "JAVASCRIPT"}
+                                      :source "outcome = deviceProfilesDao.getDeviceProfiles('ana', 'alpha').size() === 1 ? 'true' : 'false';"}})]
+        (is (= "true" (:outcome (step t "DeviceMatchNode" {:useScript true :script "m"} :shared ana))))))
     (is (= "successOutcome" (:outcome (step t "OathDeviceStorageNode" {}
                                             :shared (assoc ana "sling.oathPending" {:uuid "o1" :sharedSecret "00"})))))
     (is (= ["o1"] (map :uuid (get-in (user t) [:_meta :oathDeviceProfiles]))))))
