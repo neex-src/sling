@@ -335,3 +335,10 @@
       (is (true? (valid?)))
       (swap! (:sso *srv*) update-in [id :auth-time] - (* 121 60))
       (is (false? (valid?)) "past the two hours of session.json"))))
+
+(deftest a-page-sends-its-stage-and-titles
+  (add-journey! "Titled" [["PageNode" {:nodes [{:_id "u9" :nodeType "UsernameCollectorNode"}] :stage "who-are-you"
+                                       :pageHeader {:en "Welcome back"} :pageDescription {:en "Your name, please"}}]]
+                engine/success-id)
+  (is (= {:stage "who-are-you" :header "Welcome back" :description "Your name, please"}
+         (select-keys (:body (run-journey "Titled")) [:stage :header :description]))))

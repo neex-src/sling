@@ -200,7 +200,8 @@
                   (:callbacks r)
                   (let [s' (-> s (update :shared merge (:shared r)) (update :transient merge (:transient r))
                                (assoc :pending (:callbacks r)))]
-                    {:status :callbacks :callbacks (wire (:callbacks r)) :session s'})
+                    (cond-> {:status :callbacks :callbacks (wire (:callbacks r)) :session s'}
+                      (:page r) (assoc :page (:page r))))
 
                   :else
                   (let [s' (-> s

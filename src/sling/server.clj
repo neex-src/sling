@@ -194,7 +194,7 @@
                      (web/json 200 (merge {:authId (str (UUID/randomUUID)) :callbacks (:callbacks res)} dbg)))
       :callbacks (let [id (str (UUID/randomUUID))]
                    (swap! sessions assoc id (assoc (:session res) :realm realm))
-                   (web/json 200 (merge {:authId id :callbacks (:callbacks res)} dbg)))
+                   (web/json 200 (merge {:authId id :callbacks (:callbacks res)} (:page res) dbg)))
       :success (let [[id cookie] (sso-from srv realm (:session res))]
                  (assoc-in (web/json 200 (merge {:tokenId id :successUrl (str "/enduser/?realm=/" realm)
                                                  :realm (str "/" realm)} dbg))

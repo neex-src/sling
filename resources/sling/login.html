@@ -15,7 +15,8 @@
   nav a { margin-right: .6rem }
 </style>
 <!--theme-->
-<h1>Sign in</h1>
+<h1 id="h">Sign in</h1>
+<p id="d"></p>
 <form id="f"></form>
 <p class="msg" id="m"></p>
 <nav>
@@ -115,6 +116,9 @@ function render(s) {
   const away = s.callbacks.find(c => c.type === 'RedirectCallback');
   if (away) return leave(s, Object.fromEntries(away.output.map(x => [x.name, x.value])));
   state = s;
+  const plain = x => new DOMParser().parseFromString(x || '', 'text/html').body.textContent;
+  document.getElementById('h').textContent = plain(s.header) || 'Sign in';
+  document.getElementById('d').textContent = plain(s.description);
   const data = s.callbacks.find(c => c.type === 'MetadataCallback')?.output[0].value;
   if (data?._type === 'WebAuthn') return passkey(s, data);
   const profiles = s.callbacks.filter(c => c.type === 'DeviceProfileCallback');

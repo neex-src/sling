@@ -41,21 +41,43 @@
 
 (defn- seen-profile [session] (some-> (get-in session [:shared profile-key]) walk/keywordize-keys))
 
+(defn- differences
+  "How many attributes of two device metadata maps differ."
+  [a b]
+  (if (and (map? a) (map? b))
+    (reduce + 0 (for [k (distinct (concat (keys a) (keys b)))] (differences (get a k) (get b k))))
+    (if (= a b) 0 1)))
+
+(defn- expired? [{:keys [lastSelectedDate]} days]
+  (boolean (and lastSelectedDate days (pos? days) (< lastSelectedDate (* 1000 (- (jwt/now) (* days 86400)))))))
+
+(defn- scripted-match
+  "The node's own script decides, seeing the saved profiles through `deviceProfilesDao`."
+  [{:keys [tenant session config all-inputs]} saved]
+  (if-let [script (get-in tenant [:scripts (:script config)])]
+    (let [dao (str "var deviceProfilesDao = {getDeviceProfiles: function () { var p = " (json/generate-string saved)
+                   "; return typeof java === 'undefined' ? p : new java.util.ArrayList(p); }};")
+          r (engine/run-node-script tenant session all-inputs script {:prelude-js dao})]
+      (if (:error r) r (select-keys r [:outcome :shared :transient :callbacks])))
+    {:error (str "script " (pr-str (:script config)) " not found")}))
+
 (defmethod engine/run-node "DeviceMatchNode" [{:keys [session config] :as ctx}]
-  (if (:useScript config)
-    {:error "a scripted device match is not modelled"}
-    (let [seen (seen-profile session)
-          saved (first (filter #(= (:identifier %) (:identifier seen)) (kept (nodes/the-user ctx) :deviceProfiles)))]
-      {:outcome (cond (or (nil? seen) (nil? saved)) "unknownDevice"
-                      (= (:metadata saved) (:metadata seen)) "true"
-                      :else "false")})))
+  (let [profiles (kept (nodes/the-user ctx) :deviceProfiles)]
+    (if (:useScript config)
+      (scripted-match ctx profiles)
+      (let [seen (seen-profile session)
+            saved (first (filter #(= (:identifier %) (:identifier seen)) profiles))]
+        {:outcome (cond (or (nil? seen) (nil? saved) (expired? saved (:expiration config))) "unknownDevice"
+                        (<= (differences (:metadata saved) (:metadata seen)) (or (:acceptableVariance config) 0)) "true"
+                        :else "false")}))))
 
 (defmethod engine/run-node "DeviceSaveNode" [{:keys [session] :as ctx}]
   (let [u (nodes/the-user ctx)
         seen (seen-profile session)]
     (when (and u seen)
       (keep! ctx u :deviceProfiles
-             (conj (vec (remove #(= (:identifier %) (:identifier seen)) (kept u :deviceProfiles))) seen))))
+             (conj (vec (remove #(= (:identifier %) (:identifier seen)) (kept u :deviceProfiles)))
+                   (assoc seen :lastSelectedDate (* 1000 (jwt/now)))))))
   {:outcome "outcome"})
 
 ;; ---- CBOR and authenticator data -----------------------------------------------------------

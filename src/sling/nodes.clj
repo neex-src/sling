@@ -62,6 +62,14 @@
 
 ;; ---- page ----------------------------------------------------------------------------------
 
+(defn localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
+
+(defn- page-texts
+  "What /authenticate sends beside a page's callbacks: a front end picks its screen by `stage`."
+  [{:keys [stage pageHeader pageDescription]}]
+  (into {} (remove (comp str/blank? str val)
+                   {:stage stage :header (localized pageHeader) :description (localized pageDescription)})))
+
 (defmethod engine/run-node "PageNode" [{:keys [config tenant session all-inputs]}]
   (let [children (:nodes config)
         by-child (group-by :child all-inputs)
@@ -73,7 +81,8 @@
       (if (= i (count children))
         (if (some :callbacks done)
           ;; one field refused brings the whole page back, as the platform shows it
-          (assoc out :callbacks
+          (assoc out :page (page-texts config)
+                 :callbacks
                  (vec (for [[i r] (map-indexed vector done)
                             c (or (:callbacks r) (when (seq all-inputs) (:callbacks (run s i nil))))]
                         (assoc c :child i))))
@@ -167,8 +176,6 @@
       {:callbacks [{:type "ChoiceCallback" :args {:prompt (:prompt config) :choices choices
                                                    :defaultChoice (max 0 (.indexOf choices (:defaultChoice config)))}}]})))
 
-(defn localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
-
 (defmethod engine/run-node "MessageNode" [{:keys [config inputs]}]
   (if (seq inputs)
     (let [yes? (contains? #{0 "0"} (:value (first inputs)))]
@@ -197,7 +204,8 @@
           v (or (get (obj-attrs session) (keyword attr)) (get-in session [:shared attr]))
           u (when v (idm/find-by (idm-of tenant) (identity-type tenant session config) (keyword attr) v))]
       (if u
-        {:outcome "true" :shared (merge {"_id" (:_id u) "username" (:userName u)}
+        {:outcome "true" :shared (merge {"_id" (:_id u)
+                                         "username" (get u (keyword (or (:identifier config) "userName")) (:userName u))}
                                         (shared-attrs session {:userName (:userName u)}))}
         {:outcome "false"}))))
 
@@ -359,7 +367,7 @@
     (let [r (engine/run-node-script tenant session all-inputs found {:return "typeof config === 'undefined' ? null : config"})]
       (if (or (:error r) (not (map? (:value r))))
         (do (log/line (:services tenant) "journey" "configuration provider" (or (:error r) "set no `config`"))
-            {:outcome "CONFIGURATION_FAILURE"})
+            {:outcome "CONFIGURATION_FAILED"})
         (engine/run-node (assoc ctx :type (:nodeType config) :config (assoc (:value r) :_id (:_id config))))))
     {:error (str "script " (pr-str (:script config)) " not found")}))
 
