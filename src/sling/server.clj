@@ -17,8 +17,10 @@
   call into a module that is off answers 404 and names it, so a hidden dependency shows at once.
 
   The tenant is read from a sling directory (tenant/, PUTs write the files back, so `git diff`
-  shows what a deploy changed) or from a Frodo export ({:frodo dir}; PUTs stay in memory unless
-  {:write true}, then they go back into the export's files, see sling.frodowrite).
+  shows what a deploy changed), from a Frodo export ({:frodo dir}; PUTs stay in memory unless
+  {:write true}, then they go back into the export's files, see sling.frodowrite) or from a
+  fr-config-manager environment folder ({:fr-config dir}, see sling.frconfig; read only).
+  Every realm found is loaded unless :realm names some; a URL without a realm gets alpha.
   Management calls need a token with fr:am:* (or fr:idm:* for /openidm), an SSO session, or the
   dev token. Send `X-Sling-Debug: true` on /authenticate to get the reason and the node trace.
 
@@ -29,10 +31,12 @@
             [clojure.string :as str]
             [sling.am :as am]
             [sling.engine :as engine]
+            [sling.frconfig :as frconfig]
             [sling.frodo :as frodo]
             [sling.frodowrite :as fw]
             [sling.idm :as idm]
             [sling.jwt :as jwt]
+            [sling.log :as log]
             [sling.mfa]
             [sling.oauth :as oauth]
             [sling.openidm :as openidm]
@@ -40,7 +44,8 @@
             [sling.web :as web])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.net InetSocketAddress)
-           (java.util Base64 UUID)))
+           (java.util Base64 UUID)
+           (java.util.concurrent ExecutorService Executors)))
 
 (def all-modules #{:journeys :oauth :idm :am :esv})
 
@@ -58,7 +63,8 @@
   "The request context an IDM script sees as `context`, from whoever is calling."
   [srv req realm]
   (let [claims (some->> (web/bearer req) (oauth/token-claims srv))
-        sso (oauth/sso-session srv req)]
+        sso (oauth/sso-session srv req)
+        realm (store/realm-of @(:tenant srv) (or (:realm sso) (some-> (:realm claims) (subs 1)) realm))]
     {:security {:authenticationId (or (:subname claims) (:username sso) "local-dev")
                 :authorization {:id (or (:sub claims) (:user-id sso) "local-dev")
                                 :component (if (and sso (not claims)) (str "managed/" realm "_user") "internal/user")
@@ -84,7 +90,8 @@
     [id (str (:cookie-name opts) "=" id "; Path=/; HttpOnly; SameSite=Lax")]))
 
 (defn- authenticate [{:keys [tenant sessions] :as srv} req realm]
-  (let [t @tenant
+  (let [t (store/in-realm @tenant realm)
+        waiting #(let [s (get @sessions %)] (when (= realm (:realm s)) s))
         debug? (= "true" (web/header req "x-sling-debug"))
         in (web/json-body req)
         journey (if (= "service" (web/param req "authIndexType"))
@@ -93,11 +100,11 @@
         suspended-id (web/param req "suspendedId")
         res (cond
               suspended-id
-              (if-let [s (get @sessions (str "suspended:" suspended-id))]
+              (if-let [s (waiting (str "suspended:" suspended-id))]
                 (do (swap! sessions dissoc (str "suspended:" suspended-id)) (engine/resume-suspended t s))
                 {:status :failure :reason "unknown or used suspendedId" :session nil})
               (:authId in)
-              (if-let [s (get @sessions (:authId in))]
+              (if-let [s (waiting (:authId in))]
                 (engine/resume t s (:callbacks in))
                 {:status :failure :reason "unknown or expired authId" :session nil})
               :else
@@ -106,10 +113,10 @@
                                         :sessionProperties (get-in res [:session :props])}})]
     (when (and (:authId in) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
     (case (:status res)
-      :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id])) (:session res))
+      :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id])) (assoc (:session res) :realm realm))
                      (web/json 200 (merge {:authId (str (UUID/randomUUID)) :callbacks (:callbacks res)} dbg)))
       :callbacks (let [id (str (UUID/randomUUID))]
-                   (swap! sessions assoc id (:session res))
+                   (swap! sessions assoc id (assoc (:session res) :realm realm))
                    (web/json 200 (merge {:authId id :callbacks (:callbacks res)} dbg)))
       :success (let [[id cookie] (sso-from srv realm (:session res))]
                  (assoc-in (web/json 200 (merge {:tokenId id :successUrl (str "/enduser/?realm=/" realm)
@@ -124,9 +131,9 @@
 
 (defn- persist!
   "With --write on a Frodo export, put what just changed back into the export's files."
-  [{:keys [tenant files opts realm]} kind id]
-  (when files
-    (let [root (:frodo opts) t @tenant]
+  [{:keys [tenant files opts]} realm kind id]
+  (when-let [files (get files realm)]
+    (let [root (:frodo opts) t (store/in-realm @tenant realm)]
       (case kind
         :tree (update-files! files #(fw/write-journey! root realm t % id))
         :node (doseq [j (fw/journeys-with-node t id)] (update-files! files #(fw/write-journey! root realm t % j)))
@@ -136,16 +143,17 @@
         :config (update-files! files #(fw/write-config! root t % id))
         :variable (update-files! files #(fw/write-variable! root t % id))))))
 
-(defn- reload! [{:keys [tenant dir realm]}]
-  (swap! tenant (fn [old] (merge (store/load-tenant dir realm) (select-keys old [:services :clients])))))
+(defn- reload! [{:keys [tenant dir]} realm]
+  (swap! tenant update-in [:realms realm] merge (select-keys (store/load-tenant dir realm) [:trees :nodes :scripts])))
 
 (defn- decode-script [{:keys [script] :as body}]
   {:meta (dissoc body :script) :source (String. (.decode (Base64/getDecoder) ^String script) "UTF-8")})
 
 (defn- manage [{:keys [tenant dir opts] :as srv} req realm kind args]
   (let [m (:method req)
-        files? (and dir (not (:frodo opts)))
-        t @tenant]
+        files? (and dir (not (:frodo opts)) (not (:fr-config opts)))
+        t (store/in-realm @tenant realm)
+        now #(store/in-realm @tenant realm)]
     (case [kind m]
       [:trees "GET"] (if-let [name (first args)]
                        (if-let [tree (get-in t [:trees name])]
@@ -153,19 +161,20 @@
                          (web/error 404 (str "Tree " name " not found")))
                        (web/json 200 {:result (vec (vals (:trees t))) :resultCount (count (:trees t))}))
       [:trees "PUT"] (let [name (first args) b (assoc (web/json-body req) :_id name)]
-                       (if files? (do (store/put-tree! dir realm name b) (reload! srv))
-                           (do (swap! tenant assoc-in [:trees name] b) (persist! srv :tree name)))
-                       (web/json 200 (assoc (get-in @tenant [:trees name]) :_rev "0")))
+                       (if files? (do (store/put-tree! dir realm name b) (reload! srv realm))
+                           (do (swap! tenant assoc-in [:realms realm :trees name] b) (persist! srv realm :tree name)))
+                       (web/json 200 (assoc (get-in (now) [:trees name]) :_rev "0")))
       [:nodes "GET"] (if-let [n (get-in t [:nodes (nth args 2)])]
                        (web/json 200 n)
                        (web/error 404 "node not found"))
       [:nodes "PUT"] (let [[type version id] (update args 1 #(or % "1.0"))
                            cfg (web/json-body req)]
                        (if files?
-                         (do (store/put-node! dir realm type version id cfg) (reload! srv))
-                         (do (swap! tenant assoc-in [:nodes id] (assoc cfg :_type (merge {:_id type} (:_type cfg)) :_id id))
-                             (persist! srv :node id)))
-                       (web/json 200 (get-in @tenant [:nodes id])))
+                         (do (store/put-node! dir realm type version id cfg) (reload! srv realm))
+                         (do (swap! tenant assoc-in [:realms realm :nodes id]
+                                    (assoc cfg :_type (merge {:_id type} (:_type cfg)) :_id id))
+                             (persist! srv realm :node id)))
+                       (web/json 200 (get-in (now) [:nodes id])))
       [:scripts "GET"] (if-let [id (first args)]
                          (if-let [s (get-in t [:scripts id])]
                            (web/json 200 (store/script-rest s))
@@ -173,10 +182,10 @@
                          (web/json 200 {:result (mapv store/script-rest (vals (:scripts t))) :resultCount (count (:scripts t))}))
       [:scripts "PUT"] (let [id (first args) b (web/json-body req)]
                          (if files?
-                           (do (store/put-script! dir realm id b) (reload! srv))
-                           (do (swap! tenant assoc-in [:scripts id] (decode-script (assoc b :_id id)))
-                               (persist! srv :script id)))
-                         (web/json 200 (store/script-rest (get-in @tenant [:scripts id]))))
+                           (do (store/put-script! dir realm id b) (reload! srv realm))
+                           (do (swap! tenant assoc-in [:realms realm :scripts id] (decode-script (assoc b :_id id)))
+                               (persist! srv realm :script id)))
+                         (web/json 200 (store/script-rest (get-in (now) [:scripts id]))))
       (web/error 405 (str m " " (name kind))))))
 
 ;; ---- routing -------------------------------------------------------------------------------
@@ -211,17 +220,23 @@
      [#"^/sling/outbox$" :am :outbox]
      [#"^/environment/(variables|secrets)(?:/([^/]+))?$" :esv :env]]))
 
+(def ^:private realm-kinds #{:authenticate :sessions :trees :nodes :scripts :oauth})
+
 (defn handle
   "One request map in, one response map out. Exposed so tests can skip the socket."
-  [{:keys [realm opts] :as srv} req]
+  [{:keys [realm opts tenant] :as srv} req]
   (let [hit (some (fn [[re module kind]] (when-let [m (re-matches re (:path req))] [module kind m])) routes)]
     (if-not hit
       (web/error 404 (str "no route " (:path req)))
       (let [[module kind m] hit
-            r (or (second m) realm)]
+            asked (when (realm-kinds kind) (second m))
+            r (if (and asked (not= asked "root")) asked realm)]
         (cond
           (not ((:modules opts) module))
           (web/error 404 (str (:path req) " belongs to module " (name module) ", which is off in this run"))
+
+          (not (contains? (:realms @tenant) r))
+          (web/error 404 (str "realm " r " is not loaded; loaded: " (str/join ", " (sort (keys (:realms @tenant))))))
 
           :else
           (case kind
@@ -252,7 +267,7 @@
                      (deny srv req))
             :config (if (allowed? srv req "fr:idm:*")
                       (let [r (openidm/handle-config (:openidm srv) req (second m))]
-                        (when (and (= "PUT" (:method req)) (= 200 (:status r))) (persist! srv :config (second m)))
+                        (when (and (= "PUT" (:method req)) (= 200 (:status r))) (persist! srv realm :config (second m)))
                         r)
                       (deny srv req))
             ;; Someone asks after the connector servers; this tenant has none connected
@@ -264,7 +279,7 @@
             :env (if (allowed? srv req "fr:idc:esv:*")
                    (let [r (am/environment (:tenant srv) req (nth m 1) (nth m 2))]
                      (when (and (= "variables" (nth m 1)) (#{"PUT" "DELETE"} (:method req)) (= 200 (:status r)))
-                       (persist! srv :variable (nth m 2)))
+                       (persist! srv realm :variable (nth m 2)))
                      r)
                    (deny srv req))))))))
 
@@ -311,60 +326,117 @@
     (with-open [o (.getResponseBody ex)] (.write o bytes))))
 
 (defn- seed-identities
-  "The IDM store at start: :idm from services.edn as given, plus every :users entry as a
-  <realm>_user (attributes flattened, :managed merged in), so the old fakes and REST agree."
-  [services realm]
-  (let [store (atom {})
-        users (for [[name {:keys [password attrs]}] (:users services)]
-                (merge {:_id (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8")))
-                        :userName name :password password :accountStatus "active"}
-                       (update-vals (update-keys attrs keyword) #(if (and (sequential? %) (= 1 (count %))) (first %) %))
-                       (get-in services [:managed name])))]
-    (doseq [u users] (idm/create! store (str realm "_user") u))
+  "The IDM store at start: :idm from services.edn as given, plus every :users entry as a user of
+  its :realm (else the default one; attributes flattened, :managed merged in)."
+  [services default-realm]
+  (let [store (atom {})]
+    (doseq [[name {:keys [password attrs realm]}] (:users services)
+            :let [realm (or realm default-realm)]]
+      (idm/create! store (str realm "_user")
+                   (merge {:_id (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8")))
+                           :userName name :password password :accountStatus "active"}
+                          (update-vals (update-keys attrs keyword) #(if (and (sequential? %) (= 1 (count %))) (first %) %))
+                          (get-in services [:managed name]))))
     (doseq [[type objs] (:idm services), o objs] (idm/create! store type o))
     store))
+
+(defn- add-local
+  "services.edn on top of what the source gave: :esv, :secrets, :clients and :connectors entry by
+  entry, the rest whole."
+  [services local]
+  (reduce (fn [m k] (if (or (k services) (k local)) (assoc m k (merge (k services) (k local))) m))
+          (merge services local)
+          [:esv :secrets :clients :connectors]))
+
+(defn- load-realms
+  "The tenant from the source the options name, `asked` realms (\"alpha,bravo\") or all it has."
+  [{:keys [dir frodo fr-config]} asked local]
+  (let [[found load-one] (cond
+                           fr-config [(frconfig/realms fr-config) #(frconfig/load-tenant fr-config % local)]
+                           frodo [(frodo/realms frodo) #(frodo/load-tenant frodo %)]
+                           :else [(store/realms dir) #(store/load-tenant dir %)])
+        asked (when asked (vec (remove str/blank? (str/split asked #","))))
+        missing (when (seq found) (seq (remove (set found) asked)))
+        _ (when missing
+            (throw (ex-info (str "no realm " (str/join ", " missing) " here; found " (str/join ", " found)) {})))
+        realms (or (seq asked) (seq found) ["alpha"])]
+    (store/assemble (into (array-map) (for [r realms] [r (load-one r)]))
+                    (or (some #{"alpha"} realms) (first realms)))))
+
+(defn- log-load
+  "Received and unreceived items."
+  [{:keys [realms services load-notes] :as t}]
+  (doseq [[r {:keys [trees scripts clients]}] (sort-by key realms)]
+    (log/line services "load" (str r ":") (count trees) "journeys," (count scripts) "scripts," (count clients) "clients"))
+  (log/line services "load" (count (:managed-schemas t)) "managed objects," (count (:idm-endpoints t)) "endpoints,"
+            (count (:mappings t)) "mappings," (count (:email-templates t)) "email templates," (count (:esv services)) "ESVs")
+  (when-let [s (seq (:skipped load-notes))] (log/line services "load" "not read:" (str/join ", " s)))
+  (when-let [s (seq (:missing load-notes))] (log/line services "load" "no value for:" (str/join ", " s))))
 
 (defn start!
   "Start the fake tenant. opts:
     :port 8080 (0 = any)  :bind \"127.0.0.1\" (0.0.0.0 for containers; set :public-url to what they see)
-    :dir \"tenant\"  :realm \"alpha\"  :frodo nil (a Frodo export to load instead)
+    :dir \"tenant\"  :realm nil (realms to load, \"alpha,bravo\"; nil = all found)
+    :frodo nil (a Frodo export to load instead)  :fr-config nil (a fr-config-manager folder instead)
+    :log nil (function of one line, see sling.log; -main prints)
     :services nil (path of a services.edn to use instead of <dir>/services.edn)
     :modules all-modules  :public-url \"http://127.0.0.1:<port>\"  :token-format :jwt | :opaque
     :cookie-name \"iPlanetDirectoryPro\"  :dev-token \"local-dev\"  :access-ttl 3600
     :cors-origins nil (SPA origins allowed to call with credentials; default any localhost page)
     :write false (with :frodo: PUTs go back into the export's files, see sling.frodowrite)
   Returns the server map (atoms :tenant :sessions :sso :tokens :codes :idm); stop with (stop! it)."
-  [{:keys [port bind dir realm frodo services] :or {port 8080 bind "127.0.0.1" dir "tenant" realm "alpha"} :as o}]
-  (let [http (HttpServer/create (InetSocketAddress. ^String bind (int port)) 0)
+  [{:keys [port bind dir realm frodo fr-config services log] :or {port 8080 bind "127.0.0.1" dir "tenant"} :as o}]
+  (when (and fr-config (:write o))
+    (throw (ex-info "--write is for Frodo exports; a fr-config folder is read only" {})))
+  (let [local (if services (edn/read-string (slurp services)) {})
+        t (load-realms {:dir dir :frodo frodo :fr-config fr-config} realm local)
+        default-realm (:realm t)
+        http (HttpServer/create (InetSocketAddress. ^String bind (int port)) 0)
         port (.getPort (.getAddress http))
         opts (merge {:modules all-modules :public-url (str "http://127.0.0.1:" port) :token-format :jwt
                      :cookie-name "iPlanetDirectoryPro" :dev-token "local-dev"}
-                    (dissoc o :port :bind :dir :realm :services))
-        t (if frodo (frodo/load-tenant frodo realm) (store/load-tenant dir realm))
-        t (cond-> t services (update :services merge (edn/read-string (slurp services))))
-        idm (seed-identities (:services t) realm)
+                    (dissoc o :port :bind :dir :realm :services :log))
+        t (update t :services add-local local)
+        ;; how a script's call to this tenant's own URL gets here
+        self {:public (:public-url opts)
+              :local (str "http://" (if (= "0.0.0.0" bind) "127.0.0.1" bind) ":" port)}
+        idm (seed-identities (:services t) default-realm)
         tenant (atom t)
         env {:tenant tenant :idm idm :links (atom {}) :sync-log (atom []) :connectors (atom {})}
         internal {:security {:authenticationId "sling" :authorization {:id "sling" :component "internal/user"
                                                                              :roles ["internal/role/openidm-admin"]}}}
-        _ (swap! tenant update :services assoc :idm idm :realm realm :outbox (atom []) :public-url (:public-url opts)
+        _ (swap! tenant update :services assoc :idm idm :realm default-realm :outbox (atom []) :public-url (:public-url opts)
+                 :self self :log log
                  :openidm (fn [op args] (openidm/dispatch env internal 0 op args)))
+        _ (log-load @tenant)
         srv {:tenant tenant :openidm env
-             :files (when (and frodo (:write o)) (atom (frodo/provenance frodo realm)))
+             :files (when (and frodo (:write o))
+                      (into {} (for [r (keys (:realms t))] [r (atom (frodo/provenance frodo r))])))
              :sessions (atom {}) :sso (atom {}) :tokens (atom {}) :codes (atom {}) :idm idm
-             :key (jwt/new-key) :dir (when-not frodo dir) :realm realm :opts opts}]
+             :key (jwt/new-key) :dir (when-not (or frodo fr-config) dir) :realm default-realm :opts opts}
+        ;; one thread per request: a script may call the tenant while the tenant runs it
+        executor (Executors/newCachedThreadPool)]
     (.createContext http "/" (reify HttpHandler
                                (handle [_ ex]
-                                 (send! ex (let [req (->request ex)]
-                                             (try (with-cors srv req #(handle srv req))
-                                                  (catch Throwable e (web/error 500 (str e)))))))))
+                                 (let [started (System/nanoTime)
+                                       req (->request ex)
+                                       res (try (with-cors srv req #(handle srv req))
+                                                (catch Throwable e
+                                                  (log/line (:services @tenant) "error" (str e))
+                                                  (web/error 500 (str e))))]
+                                   (log/line (:services @tenant) "request" (:method req) (:path req) (:status res)
+                                             (str (quot (- (System/nanoTime) started) 1000000) "ms"))
+                                   (send! ex res)))))
+    (.setExecutor http executor)
     (.start http)
-    (assoc srv :server http :port port)))
+    (assoc srv :server http :executor executor :port port)))
 
-(defn stop! [{:keys [server]}] (.stop ^HttpServer server 0))
+(defn stop! [{:keys [server executor]}]
+  (.stop ^HttpServer server 0)
+  (.shutdown ^ExecutorService executor))
 
 (defn- cli-opts
-  "--port 8080 --bind 127.0.0.1 --dir tenant --frodo <export> --services <edn> --modules oauth,idm --realm alpha
+  "--port 8080 --bind 127.0.0.1 --dir tenant --frodo <export> --fr-config <folder> --services <edn> --modules oauth,idm --realm alpha,bravo
   --token-format jwt|opaque --public-url <url> --cookie-name <name> --cors-origins <o1,o2> --write true; bare args are port then dir."
   [args]
   (loop [[a b & more :as as] args o {} bare []]
@@ -375,12 +447,14 @@
 
 (defn -main [& args]
   (let [{:keys [port modules token-format cors-origins write] :as o} (cli-opts args)
-        s (start! (cond-> (assoc o :port (Integer/parseInt (or port "8080")))
+        s (start! (cond-> (assoc o :port (Integer/parseInt (or port "8080")) :log println)
                     cors-origins (assoc :cors-origins (str/split cors-origins #","))
                     write (assoc :write (= "true" write))
                     modules (assoc :modules (set (map keyword (str/split modules #","))))
                     token-format (assoc :token-format (keyword token-format))))]
     (println "sling fake tenant on" (get-in s [:opts :public-url])
-             (if (:frodo o) (str "frodo export " (:frodo o)) (str "dir " (:dir s)))
+             (cond (:frodo o) (str "frodo export " (:frodo o))
+                   (:fr-config o) (str "fr-config " (:fr-config o))
+                   :else (str "dir " (:dir s)))
              "modules" (str/join "," (sort (map name (get-in s [:opts :modules])))))
     @(promise)))

@@ -39,11 +39,15 @@
                          (catch clojure.lang.ExceptionInfo e
                            {:__error {:code (or (:code (ex-data e)) 500) :message (ex-message e)}}))))))]
     (with-open [ctx (-> (Context/newBuilder (into-array String ["js"])) (.engine @engine) (.build))]
+      (let [env* (volatile! nil)
+            result #(json/parse-string (.asString (.execute (.getMember ^Value @env* "result") (object-array [%]))) true)]
       (try
         (let [env (.execute (.eval ctx (Source/create "js" ^String @prelude)) (object-array [host (json/generate-string vars)]))
+              _ (vreset! env* env)
               globals (.getBindings ctx "js")
               bindings (.getMember env "bindings")]
           (doseq [k (.getMemberKeys bindings)] (.putMember globals k (.getMember bindings k)))
           (let [v (.eval ctx (Source/create "js" ^String source))]
-            (assoc (json/parse-string (.asString (.execute (.getMember env "result") (object-array [v]))) true) :error nil)))
-        (catch PolyglotException e {:error (thrown e)})))))
+            (assoc (result v) :error nil)))
+        (catch PolyglotException e
+          {:error (thrown e) :logs (if @env* (try (vec (:logs (result nil))) (catch Exception _ [])) [])}))))))

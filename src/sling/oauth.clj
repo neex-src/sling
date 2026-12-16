@@ -25,6 +25,7 @@
             [sling.idm :as idm]
             [sling.jwt :as jwt]
             [sling.outside :as outside]
+            [sling.store :as store]
             [sling.web :as web])
   (:import (java.security MessageDigest)
            (java.util UUID)))
@@ -71,6 +72,11 @@
   (let [ids (into (set (keys (:clients t))) (keys (get-in t [:services :clients])))]
     (into {} (for [id ids] [id (client-view id (get-in t [:clients id]) (get-in t [:services :clients id]))]))))
 
+(defn- tenant-of
+  "The tenant as `realm` sees it."
+  [srv realm]
+  (store/in-realm @(:tenant srv) realm))
+
 (defn key-set
   "The JWK set of a client or trusted issuer: inline, or fetched from its jwks URI (through
   sling.outside, so a fake or a local service answers)."
@@ -93,7 +99,7 @@
   "{:client c} or {:error response}. Accepts client_secret_basic, client_secret_post,
   private_key_jwt and, for public clients, client_id alone."
   [srv realm req]
-  (let [cs (clients @(:tenant srv))
+  (let [cs (clients (tenant-of srv realm))
         [bid bsecret] (web/basic req)
         f #(web/form1 req %)
         assertion (f "client_assertion")
@@ -172,14 +178,21 @@
 
 ;; ---- grants --------------------------------------------------------------------------------
 
+(defn- users-of [srv realm] (str (store/realm-of @(:tenant srv) realm) "_user"))
+
 (defn- user-by-name [srv realm username]
-  (idm/find-by (:idm srv) (str realm "_user") :userName username))
+  (idm/find-by (:idm srv) (users-of srv realm) :userName username))
+
+(defn- issued-in?
+  "A token or code is good only in the realm that gave it."
+  [claims realm]
+  (= (:realm claims) (str "/" (or realm "root"))))
 
 (defn- password-grant
   "Resource owner password: run the realm's default journey and answer its name and password
   callbacks, as the platform does. A journey that asks for anything else refuses the grant."
   [srv realm client req]
-  (let [t @(:tenant srv)
+  (let [t (tenant-of srv realm)
         username (web/form1 req "username")
         password (web/form1 req "password")
         journey (or (get-in t [:services :default-journey]) "Login")]
@@ -213,10 +226,9 @@
 
 (defn- code-grant [{:keys [codes] :as srv} realm client req]
   (let [code (web/form1 req "code")
-        c (get @codes code)]
-    (swap! codes dissoc code)
+        c (get (first (swap-vals! codes dissoc code)) code)]
     (cond
-      (or (nil? c) (< (:exp c) (jwt/now)) (not= (:client c) (:id client)))
+      (or (nil? c) (< (:exp c) (jwt/now)) (not= (:client c) (:id client)) (not= (:realm c) realm))
       (web/oauth-error 400 "invalid_grant" "The provided access grant is invalid, expired, or revoked.")
       (not= (:redirect-uri c) (web/form1 req "redirect_uri"))
       (web/oauth-error 400 "invalid_grant" "redirect_uri does not match the one used at /authorize")
@@ -230,9 +242,9 @@
 (defn- refresh-grant [{:keys [tokens] :as srv} realm client req]
   (let [rt (web/form1 req "refresh_token")
         {:keys [kind grant]} (get @tokens rt)]
-    (if (and (= kind :refresh) (= (:client_id grant) (:id client)))
+    (if (and (= kind :refresh) (= (:client_id grant) (:id client)) (issued-in? grant realm)
+             (contains? (first (swap-vals! tokens dissoc rt)) rt))
       (let [scope (or (grant-scope (:scope grant) (:scope grant) (web/form1 req "scope")) (:scope grant))]
-        (swap! tokens dissoc rt)
         (web/json 200 (issue srv {:client client :realm realm :sub (:sub grant) :subname (:subname grant)
                                   :scope scope :grant (:grant_type grant) :auth-time (:auth_time grant)
                                   :user (:user grant) :refresh? true})))
@@ -266,7 +278,7 @@
   (let [assertion (web/form1 req "assertion")
         claims (:claims (jwt/decode assertion))
         v #(if (and (map? %) (contains? % :value)) (:value %) %)
-        ti (first (filter #(= (:iss claims) (v (:issuer %))) (vals (:trusted-issuers @(:tenant srv)))))
+        ti (first (filter #(= (:iss claims) (v (:issuer %))) (vals (:trusted-issuers (tenant-of srv realm)))))
         ks (when ti (key-set srv {:jwks (some-> (v (:jwkSet ti)) (#(if (string? %) (json/parse-string % true) %)))
                                   :jwks-uri (v (:jwksUri ti))}))
         check (when ks (jwt/verify assertion ks :aud [(str (issuer srv realm) "/access_token") (issuer srv realm)]))
@@ -315,12 +327,13 @@
 
 (defn- authorize [{:keys [codes opts] :as srv} realm req]
   (let [p #(web/form1 req %)
-        client (get (clients @(:tenant srv)) (p "client_id"))
+        client (get (clients (tenant-of srv realm)) (p "client_id"))
         redirect (p "redirect_uri")
         back (fn [m] (web/redirect (str redirect (if (str/includes? redirect "?") "&" "?")
                                         (web/query-string (assoc m :iss (issuer srv realm) :client_id (p "client_id")
                                                                  :state (p "state"))))))
-        session (sso-session srv req)]
+        session (let [s (sso-session srv req)]
+                  (when (= (:realm s) (store/realm-of @(:tenant srv) realm)) s))]
     (cond
       (nil? client) (web/error 400 (str "unknown client_id " (pr-str (p "client_id"))))
       (not (some #{redirect} (:redirect-uris client))) (web/error 400 (str "redirect_uri " (pr-str redirect) " is not registered for " (:id client)))
@@ -341,7 +354,7 @@
             (web/redirect (str redirect "#" (web/query-string (assoc (select-keys t [:access_token :token_type :expires_in :scope])
                                                                      :state (p "state") :iss (issuer srv realm))))))
           (let [code (rand-id)]
-            (swap! codes assoc code {:client (:id client) :redirect-uri redirect :scope scope :sub (:user-id session)
+            (swap! codes assoc code {:client (:id client) :realm realm :redirect-uri redirect :scope scope :sub (:user-id session)
                                      :user (:user session) :auth-time (:auth-time session) :nonce (p "nonce")
                                      :challenge (p "code_challenge") :method (p "code_challenge_method")
                                      :exp (+ (jwt/now) 120)})
@@ -355,7 +368,7 @@
         claims (token-claims srv (web/form1 req "token"))]
     (cond
       error error
-      (nil? claims) (web/json 200 {:active false})
+      (not (and claims (issued-in? claims realm))) (web/json 200 {:active false})
       (not (or (= (:client_id claims) (:id client)) (some #{"am-introspect-all-tokens"} (:scopes client))))
       (web/json 200 {:active false})
       :else
@@ -367,8 +380,8 @@
 
 (defn- userinfo [srv realm req]
   (let [claims (token-claims srv (or (web/bearer req) (web/form1 req "access_token")))]
-    (if (and claims (some #{"openid"} (:scope claims)))
-      (let [u (idm/read-obj (:idm srv) (str realm "_user") (:sub claims))]
+    (if (and claims (issued-in? claims realm) (some #{"openid"} (:scope claims)))
+      (let [u (idm/read-obj (:idm srv) (users-of srv realm) (:sub claims))]
         (web/json 200 (merge {:sub (:sub claims) :subname (:subname claims)} (user-claims u (:scope claims)))))
       (web/json 401 {:error "invalid_token" :error_description "The access token provided is expired, revoked, malformed, or invalid for other reasons."}))))
 
@@ -397,7 +410,7 @@
                              "urn:ietf:params:oauth:grant-type:jwt-bearer"]
      :token_endpoint_auth_methods_supported ["client_secret_basic" "client_secret_post" "private_key_jwt" "none"]
      :code_challenge_methods_supported ["plain" "S256"]
-     :scopes_supported (vec (sort (distinct (mapcat :scopes (vals (clients @(:tenant srv)))))))
+     :scopes_supported (vec (sort (distinct (mapcat :scopes (vals (clients (tenant-of srv realm)))))))
      :claims_supported ["sub" "subname" "email" "given_name" "family_name" "name" "phone_number"]}))
 
 (defn handle

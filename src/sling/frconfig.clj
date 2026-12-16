@@ -1,0 +1,203 @@
+(ns sling.frconfig
+  "Read one environment folder of a fr-config-manager repository (the one that holds realms/,
+  managed-objects/ and .env) as the tenant, so the config pushed to Ping is what runs here.
+
+    realms/<r>/journeys/<j>/<j>.json, nodes/**           trees and node configs
+    realms/<r>/scripts/scripts-config, scripts-content   scripts
+    realms/<r>/realm-config/agents                       OAuth2 clients, trusted JWT issuers
+    realms/<r>/realm-config/authentication.json          the realm's default journey
+    managed-objects, endpoints, sync/mappings, email-templates   with their script and text files
+    esvs/variables, esvs/secrets                         ESVs
+    sync/connectors, sync/rcs, access-config, audit, email-provider, kba, locales,
+    org-privileges, terms-conditions, ui, realms/<r>/password-policy
+                                                         served by /openidm/config, not enforced
+
+  `load-tenant` returns the same flat map per realm as sling.frodo/load-tenant, plus
+  :load-notes {:skipped [folder] :missing [name]}: what was not read and what had no value."
+  (:require [cheshire.core :as json]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.walk :as walk])
+  (:import (java.io File)
+           (java.util Base64)))
+
+;; ---- files ---------------------------------------------------------------------------------
+
+(defn- children [dir] (sort-by #(.getName ^File %) (.listFiles (io/file dir))))
+(defn- subdirs [dir] (filter #(.isDirectory ^File %) (children dir)))
+(defn- json? [^File f] (and (.isFile f) (str/ends-with? (.getName f) ".json")))
+(defn- json-files [dir] (filter json? (children dir)))
+(defn- read-json [f] (json/parse-string (slurp f) true))
+
+(defn folder?
+  "Whether `root` is laid out by fr-config-manager."
+  [root]
+  (.isDirectory (io/file root "realms")))
+
+(defn realms [root] (mapv #(.getName ^File %) (subdirs (io/file root "realms"))))
+
+;; ---- placeholders --------------------------------------------------------------------------
+
+(def ^:private env-line
+  #"(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][\w.]*)[ \t]*=[ \t]*(?:\"([^\"\\]*+(?:\\.[^\"\\]*+)*+)\"|'([^']*+)'|([^\r\n]*))")
+
+(defn- dotenv [root]
+  (let [f (io/file root ".env")]
+    (into {} (for [[_ k double-quoted single-quoted bare] (when (.isFile f) (re-seq env-line (slurp f)))]
+               [k (cond double-quoted (str/replace double-quoted "\\n" "\n")
+                        single-quoted single-quoted
+                        :else (str/trim (str/replace bare #"(^|\s)#.*$" "")))]))))
+
+(defn- b64 [^String s] (.encodeToString (Base64/getEncoder) (.getBytes s "UTF-8")))
+
+(defn- fill
+  "${NAME} in a file's text, as fr-config-push does it: the value of NAME, base64 when `encode?`
+  unless written ${BASE64:NAME}; an escaped \\\\${ stays ${. A name without a value stays as it is."
+  [text {:keys [env missing]} encode?]
+  (str/replace text #"(\\\\)?\$\{(BASE64:)?([^}]*)\}"
+               (fn [[all escaped encoded name]]
+                 (cond
+                   escaped (subs all 2)
+                   (env name) (cond-> (env name) (and encode? (not encoded)) b64)
+                   :else (do (swap! missing conj name) all)))))
+
+(def ^:private typed
+  {:$string str
+   :$bool #(= "true" (str %))
+   :$int #(parse-long (str %))
+   :$number #(parse-double (str %))
+   :$list #(str/split (str %) #",")
+   :$array #(json/parse-string (str %) true)
+   :$object #(json/parse-string (str %) true)})
+
+(defn- resolve-esvs
+  "What a tenant does at restart: &{esv.x} in configuration takes the ESV's value (&{esv.x|y}
+  takes y when there is none), and {\"$int\" \"&{..}\"} and its kind get their type."
+  [{:keys [esvs missing]} x]
+  (walk/postwalk
+   (fn [v]
+     (cond
+       (string? v) (str/replace v #"&\{([^}|]+)(?:\|([^}]*))?\}"
+                                (fn [[all k fallback]]
+                                  (str (or (get esvs k) fallback (do (swap! missing conj k) all)))))
+       (and (map? v) (= 1 (count v)) (typed (key (first v))))
+       (let [[k s] (first v)]
+         (if (and (string? s) (str/includes? s "&{")) v ((typed k) s)))
+       :else v))
+   x))
+
+(defn- inline
+  "fr-config moves scripts and texts into files beside the JSON and leaves {:file name}: put them
+  back. A script becomes {:source ..}, a text (mail body, CSS, terms) the string itself."
+  [dir x]
+  (walk/postwalk
+   (fn [v]
+     (let [f (when (and (map? v) (string? (:file v))) (io/file dir (:file v)))]
+       (cond
+         (not (and f (.isFile f))) v
+         (:type v) (-> v (dissoc :file) (assoc :source (slurp f)))
+         (= [:file] (keys v)) (slurp f)
+         :else v)))
+   x))
+
+(defn- config
+  "One JSON file as it runs: ESVs resolved, then the neighbour files put back (those stay as written)."
+  [ctx ^File f]
+  (inline (.getParentFile f) (resolve-esvs ctx (read-json f))))
+
+;; ---- ESVs ----------------------------------------------------------------------------------
+
+(defn- decode [^String s]
+  (when (and s (not (str/includes? s "${")))
+    (String. (.decode (Base64/getDecoder) s) "UTF-8")))
+
+(defn- secret-value [{:keys [valueBase64 versions]}]
+  (or valueBase64 (:valueBase64 (last (filter #(= "ENABLED" (:status %)) versions)))))
+
+(defn- esv-files
+  "{\"esv.a.b\" value} of a folder of ESV files, those without a value left out."
+  [root dir ctx value-of]
+  (into {} (for [f (json-files (io/file root dir))
+                 :let [m (json/parse-string (fill (slurp f) ctx true) true)
+                       v (decode (value-of m))]
+                 :when v]
+             [(str/replace (:_id m) "-" ".") v])))
+
+;; ---- one realm -----------------------------------------------------------------------------
+
+(defn- agents [dir type ctx]
+  (into {} (for [f (json-files (io/file dir "realm-config" "agents" type))
+                 :let [a (resolve-esvs ctx (json/parse-string (fill (slurp f) ctx false) true))]]
+             [(:_id a) a])))
+
+(defn- realm-part [dir ctx]
+  (let [journeys (subdirs (io/file dir "journeys"))
+        trees (into {} (for [j journeys, f (json-files j), :let [t (config ctx f)]] [(:_id t) t]))
+        nodes (into {} (for [j journeys, f (file-seq (io/file j "nodes")), :when (json? f)
+                             :let [n (config ctx f)]]
+                         [(:_id n) n]))
+        scripts (io/file dir "scripts")
+        auth (io/file dir "realm-config" "authentication.json")]
+    {:trees trees
+     :nodes nodes
+     :scripts (into {} (for [f (json-files (io/file scripts "scripts-config"))
+                             :let [m (read-json f)
+                                   src (some->> (get-in m [:script :file]) (io/file scripts))]]
+                         [(:_id m) {:meta (dissoc m :script) :source (if (some-> src .isFile) (slurp src) "")}]))
+     :clients (agents dir "OAuth2Client" ctx)
+     :trusted-issuers (agents dir "TrustedJwtIssuer" ctx)
+     :default-journey (when (.isFile auth)
+                        (let [j (get-in (read-json auth) [:core :orgConfig])] (when (trees j) j)))}))
+
+;; ---- the tenant ----------------------------------------------------------------------------
+
+(def ^:private config-folders
+  ["sync/connectors" "sync/rcs" "access-config" "audit" "email-provider" "kba" "locales"
+   "org-privileges" "terms-conditions" "ui"])
+
+(def ^:private read-folders
+  (into #{"realms" "managed-objects" "endpoints" "sync" "email-templates" "esvs"}
+        (remove #(str/includes? % "/") config-folders)))
+
+(defn- skipped [root realm-dir]
+  (vec (concat (for [d (subdirs root) :let [n (.getName ^File d)] :when (not (read-folders n))] n)
+               (for [d (subdirs realm-dir) :let [n (.getName ^File d)]
+                     :when (not (#{"journeys" "scripts" "realm-config" "password-policy"} n))]
+                 (str "realms/*/" n)))))
+
+(defn load-tenant
+  "The environment folder `root` as the tenant of `realm`. `local` is the services.edn map: its
+  :esv and :secrets count when &{..} is resolved."
+  ([root realm] (load-tenant root realm {}))
+  ([root realm local]
+   (let [file-env (dotenv root)
+         missing (atom #{})
+         ctx {:env #(or (System/getenv %) (get file-env %)) :missing missing}
+         variables (esv-files root "esvs/variables" ctx #(or (:valueBase64 %) (some-> (:value %) b64)))
+         secrets (esv-files root "esvs/secrets" ctx secret-value)
+         ctx (assoc ctx :esvs (merge variables secrets (:esv local) (:secrets local)))
+         realm-dir (io/file root "realms" realm)
+         named (fn [dir] (for [d (subdirs (io/file root dir)), f (json-files d)]
+                           [(.getName ^File d) (config ctx f)]))
+         templates (into {} (named "email-templates"))
+         objects (into {} (for [[_ o] (named "managed-objects") :when (:name o)] [(:name o) o]))
+         endpoints (into {} (named "endpoints"))
+         mappings (vec (map second (named "sync/mappings")))
+         idm-config (into {} (for [dir (conj (mapv #(io/file root %) config-folders) (io/file realm-dir "password-policy"))
+                                   f (json-files dir)
+                                   :let [c (config ctx f)]
+                                   :when (:_id c)]
+                               [(:_id c) c]))
+         esv-meta (into {} (for [f (json-files (io/file root "esvs/variables"))
+                                 :let [m (read-json f)]]
+                             [(:_id m) (select-keys m [:description :expressionType])]))
+         part (realm-part realm-dir ctx)]
+     (merge part
+            {:dir (str root) :realm realm
+             :managed-schemas objects
+             :idm-endpoints endpoints
+             :mappings mappings
+             :email-templates templates
+             :idm-config (merge idm-config (into {} (for [[n t] templates] [(str "emailTemplate/" n) t])))
+             :services {:esv variables :secrets secrets :esv-meta esv-meta}
+             :load-notes {:skipped (skipped root realm-dir) :missing (vec (sort @missing))}}))))

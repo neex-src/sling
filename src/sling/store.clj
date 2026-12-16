@@ -48,6 +48,47 @@
                                    js (io/file (sub "scripts") (str (base-name f) ".js"))]]
                          [(:_id m) {:meta m :source (if (.exists js) (slurp js) "")}]))}))
 
+;; ---- several realms ------------------------------------------------------------------------
+
+(def ^:private realm-owned [:trees :nodes :scripts :clients :trusted-issuers :default-journey])
+
+(defn- combine [a b]
+  (cond (and (map? a) (map? b)) (merge-with combine a b)
+        (and (vector? a) (vector? b)) (vec (distinct (concat a b)))
+        :else b))
+
+(defn realms
+  "The realms a tenant directory holds."
+  [dir]
+  (vec (for [d (sort-by #(.getName %) (.listFiles (io/file dir)))
+             :when (some #(.isDirectory (io/file d %)) ["journeys" "nodes" "scripts"])]
+         (.getName d))))
+
+(defn assemble
+  "Flat tenants, one per realm ({realm tenant}, as the loaders return them), as one: what a realm
+  owns under [:realms realm], everything else shared. `default` serves a URL without a realm."
+  [loaded default]
+  (assoc (reduce combine {} (for [t (vals loaded)] (apply dissoc t realm-owned)))
+         :realm default
+         :realms (into {} (for [[r t] loaded] [r (select-keys t realm-owned)]))))
+
+(defn realm-of
+  "`realm` if the tenant has it, else the default one (a URL without a realm says \"root\")."
+  [t realm]
+  (if (contains? (:realms t) realm) realm (:realm t)))
+
+(defn in-realm
+  "The tenant as `realm` sees it, in the flat shape everything that runs it reads."
+  [t realm]
+  (let [r (realm-of t realm)
+        own (get-in t [:realms r])]
+    (-> (merge t own)
+        (assoc :realm r)
+        (assoc-in [:services :realm] r)
+        (update-in [:services :default-journey] #(or % (:default-journey own) "Login")))))
+
+;; ---- writing -------------------------------------------------------------------------------
+
 (defn put-tree! [dir realm name tree]
   (write-json! (io/file dir realm "journeys" (str name ".json")) (assoc tree :_id name)))
 
