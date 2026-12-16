@@ -129,9 +129,13 @@ A call into a part that is off answers 404 with the name of the part. `X-Sling-D
 ## What it does on your machine
 
 - Listens on 127.0.0.1 (unless you pass `--bind`).
-- `bb serve` also opens the script debugger (port 9229) and an nREPL (a free port, written to
-  `.nrepl-port`), both on 127.0.0.1 only. Either one lets a program on your machine run code in it.
-- The debug page shows secrets and changes values. It answers only this machine, as localhost.
+- `bb serve` also opens the script debugger (port 9229) and an nREPL (a free port, printed, and
+  written to `.nrepl-port` if there is none), both on 127.0.0.1 only. Either one lets a program on
+  your machine run code in it.
+- The debug page shows secrets and changes values. It and its `/sling/api` answer only this
+  machine, as localhost. The rest of the fake tenant is as open as a test tenant: the outbox
+  (`/sling/outbox`) needs no token, and the dev token `local-dev` reads and writes ESVs. Do not
+  `--bind` it to a network you do not trust.
 - Reads the tenant from `tenant/`, a fr-config-manager folder or a Frodo export. With `tenant/`,
   journeys, nodes and scripts changed through the API are written back, so `git diff` shows them.
   Other changes stay in memory.
