@@ -193,6 +193,13 @@
         (is (= 412 (:status (call "PATCH" (str users "/" _id) :headers (assoc bearer "If-Match" _rev)
                                   :body [{:operation "remove" :field "/givenName"}]))))))))
 
+(deftest coverage-names-what-an-idm-script-needs
+  (let [source (str "require('lib/thing'); var f = java.nio.file.Files; var t = java.lang.Boolean.TRUE;"
+                    " openidm.read('profile/managed/u'); openidm.read('config/custom');"
+                    " openidm.action('policy/managed/u', 'validateObject', {}); openidm.query('repo/link', {});")]
+    (is (= ["resource read profile/managed" "require lib/thing" "Java java.nio.file.Files"]
+           (:why (first (frodo/idm-coverage {:idm-endpoints {"x" {:type "text/javascript" :source source}}})))))))
+
 (deftest service-account-like-frodo
   (let [k (jwt/new-key "sa-key")
         sa "8a4fce63-0000-4000-8000-00000000005a"

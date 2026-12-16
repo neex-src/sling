@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [sling.engine :as engine]
             [sling.idm :as idm]
+            [sling.frconfig :as frconfig]
             [sling.jwt :as jwt]
             [sling.server :as server]
             [sling.web :as web])
@@ -127,6 +128,16 @@
     (is (= [302 "/bye"] ((juxt :status :location) (logout "?goto=%2Fbye"))))
     (is (false? (valid?)))
     (is (= 200 (:status (logout "?goto=https%3A%2F%2Fevil.example%2F"))) "an address the realm does not allow")))
+
+(deftest an-idm-script-has-java-config-and-links
+  (let [r (call "GET" "/openidm/endpoint/links" :headers {"Authorization" "Bearer local-dev"})]
+    (is (= {:linked "b" :left 0 :on true :theme true :encoded "YWJj"} (:body r)))))
+
+(deftest a-value-that-is-not-base64-is-noted-not-thrown
+  (let [missing (atom #{})]
+    (is (= "abc" (#'frconfig/decode {:missing missing} "esv-a" "YW\nJj\n")) "wrapped lines, as base64 prints them")
+    (is (nil? (#'frconfig/decode {:missing missing} "esv-b" "plain text!")))
+    (is (= #{"esv-b (value is not base64)"} @missing))))
 
 (deftest one-realm-when-asked
   (let [s (start :realm "bravo")]

@@ -110,9 +110,15 @@
 
 ;; ---- ESVs ----------------------------------------------------------------------------------
 
-(defn- decode [^String s]
+(defn- decode
+  "The text of an ESV's base64 value, nil when it has none. One that is not base64 (a ${BASE64:..}
+  placeholder expects it encoded already) is noted as missing under `id`."
+  [{:keys [missing]} id ^String s]
   (when (and s (not (str/includes? s "${")))
-    (String. (.decode (Base64/getDecoder) s) "UTF-8")))
+    (try (String. (.decode (Base64/getDecoder) (str/replace s #"\s" "")) "UTF-8")
+         (catch IllegalArgumentException _
+           (swap! missing conj (str id " (value is not base64)"))
+           nil))))
 
 (defn- secret-value [{:keys [valueBase64 versions]}]
   (or valueBase64 (:valueBase64 (last (filter #(= "ENABLED" (:status %)) versions)))))
@@ -122,7 +128,7 @@
   [root dir ctx value-of]
   (into {} (for [f (json-files (io/file root dir))
                  :let [m (json/parse-string (fill (slurp f) ctx true) true)
-                       v (decode (value-of m))]
+                       v (decode ctx (:_id m) (value-of m))]
                  :when v]
              [(str/replace (:_id m) "-" ".") v])))
 

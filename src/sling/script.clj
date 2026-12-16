@@ -159,6 +159,31 @@
     "openidm.query" (openidm-query services args)
     nil))
 
+(defn- host-of
+  "The door out of the sandbox: (host op json) -> json, or nil for 'not there'."
+  [services]
+  (reify ProxyExecutable
+    (execute [_ args]
+      (let [op (.asString ^Value (aget args 0))
+            a (json/parse-string (.asString ^Value (aget args 1)) true)
+            r (host-op services op a)]
+        (when (some? r) (json/generate-string r))))))
+
+(def ^:private java-names ["JavaImporter" "Packages" "org" "javax" "com" "java"])
+
+(defn install-java!
+  "Put the Java stand-ins of legacy scripts into the globals of `ctx`, for a script that is not a
+  journey script (IDM's). `services` answers what the classes need from outside."
+  [^Context ctx services]
+  (let [in (json/generate-string {:scriptName "" :realm (or (:realm services) "alpha") :shared {} :transient {}
+                                  :callbacks [] :existingSession {}
+                                  :request {:headers {} :parameters {} :cookies {}}})
+        env (.execute (.eval ctx (Source/create "js" ^String @prelude)) (object-array [(host-of services) in]))
+        legacy (.execute (.eval ctx (Source/create "js" ^String @legacy-prelude)) (object-array [env]))
+        bindings (.getMember legacy "bindings")
+        globals (.getBindings ctx "js")]
+    (doseq [k java-names] (.putMember globals k (.getMember bindings k)))))
+
 (defn run-script
   "Run `source` against `input` and the fakes in `services`.
   input: {:shared {} :transient {} :request {:headers {name [v]} :parameters {} :cookies {}}
@@ -170,12 +195,7 @@
   as :value (`__completion` there is what the script's last expression gave)."
   ([source input services] (run-script source input services {}))
   ([source input services {:keys [legacy prelude-js return] script-name :name}]
-   (let [host (reify ProxyExecutable
-                (execute [_ args]
-                  (let [op (.asString ^Value (aget args 0))
-                        a (json/parse-string (.asString ^Value (aget args 1)) true)
-                        r (host-op services op a)]
-                    (when (some? r) (json/generate-string r)))))
+   (let [host (host-of services)
          in (json/generate-string
              {:scriptName (or script-name "") :realm (or (:realm services) "alpha")
               :shared (or (:shared input) {}) :transient (or (:transient input) {})

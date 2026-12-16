@@ -46,7 +46,8 @@
 
 (defn- run-script [env ctx depth cfg what vars]
   (let [r (idmscript/run (script-of cfg what) (assoc vars :context ctx)
-                         (fn [op args] (dispatch env ctx (inc depth) op args)))]
+                         (fn [op args] (dispatch env ctx (inc depth) op args))
+                         (:services @(:tenant env)))]
     (doseq [{:keys [level message]} (:logs r)] (log/line (:services @(:tenant env)) "script" what level message))
     (when-let [e (:error r)] (fail (:code e) (str what ": " (:message e))))
     r))
@@ -391,6 +392,31 @@
                  (policy-action env type id action content))
       (fail 501 (str "action " action " on " resource " is not modelled")))))
 
+;; ---- config and links -----------------------------------------------------------------------
+
+(defn- links
+  "The links sync keeps, as repo/link objects: {_id {..}}."
+  [env]
+  (into {} (for [[mapping pairs] @(:links env), [source target] pairs
+                 :let [id (str mapping ":" source)]]
+             [id {:_id id :linkType mapping :firstId source :secondId target :linkQualifier "default"}])))
+
+(defn- repo-link
+  "openidm.* on repo/link[/<id>]."
+  [env op id content params]
+  (case op
+    "read" (get (links env) id)
+    "query" (let [filter (idm/parse-filter (or (:_queryFilter params) "true"))
+                  found (vec (clojure.core/filter #(idm/matches? filter %) (vals (links env))))]
+              {:result found :resultCount (count found)})
+    "create" (let [{:keys [linkType firstId secondId]} content]
+               (swap! (:links env) assoc-in [linkType firstId] secondId)
+               (get (links env) (str linkType ":" firstId)))
+    "delete" (let [{:keys [linkType firstId] :as link} (or (get (links env) id) (fail 404 (str "no link " id)))]
+               (swap! (:links env) update linkType dissoc firstId)
+               link)
+    (fail 501 (str "openidm." op " on repo/link is not modelled"))))
+
 ;; ---- the dispatcher scripts call ------------------------------------------------------------
 
 (defn- sha [alg v] (str/join (map #(format "%02x" %) (.digest (MessageDigest/getInstance alg) (.getBytes (str v) "UTF-8")))))
@@ -405,6 +431,14 @@
                      [type oid])
         managed! #(when-not (#{"managed" "system"} kind) (fail 501 (str op " on " resource " is not modelled (only managed/, system/ and endpoint/)")))
         view #(idm/public-view % fields)]
+    (cond
+      (and (= [kind type] ["repo" "link"]) (#{"read" "query" "create" "delete"} op))
+      (repo-link env op oid content params)
+
+      (and (= kind "config") (= op "read"))
+      (get (:idm-config @(:tenant env)) (str/replace (str resource) #"^/*config/" ""))
+
+      :else
     (case op
       "create" (if (= kind "endpoint")
                  (endpoint env ctx depth type {:method "create" :content content :newResourceId id
@@ -437,7 +471,7 @@
       "hash" {:$crypto {:type "salted-hash" :value {:algorithm (or (:algorithm args) "SHA-256") :data (sha "SHA-256" (:value args))}}}
       "matches" (= (sha "SHA-256" (:value args)) (get-in args [:hashed :$crypto :value :data]))
       "uuid" (str (UUID/randomUUID))
-      (fail 501 (str "openidm." op " is not modelled")))))
+      (fail 501 (str "openidm." op " is not modelled"))))))
 
 ;; ---- REST ----------------------------------------------------------------------------------
 

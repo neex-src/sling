@@ -6,9 +6,12 @@
   patch delete query action property hash matches uuid, args as the script passed them. It returns
   a Clojure value, or throws ex-info with {:code n} which the script sees as a thrown {code, message}.
 
+  Java classes are the stand-ins legacy journey scripts get, from sling.script.
+
   Returns {:value v :object o :logs [] :error nil} or {:error {:code n :message s}}."
   (:require [cheshire.core :as json]
-            [clojure.java.io :as io])
+            [clojure.java.io :as io]
+            [sling.script :as script])
   (:import (org.graalvm.polyglot Context Engine PolyglotException Source Value)
            (org.graalvm.polyglot.proxy ProxyExecutable)))
 
@@ -29,7 +32,7 @@
 
 (defn run
   "Run `source` with `vars` (a map turned into globals: request, context, object ...)."
-  [source vars dispatch]
+  [source vars dispatch services]
   (let [host (reify ProxyExecutable
                (execute [_ args]
                  (let [op (.asString ^Value (aget args 0))
@@ -47,6 +50,7 @@
               globals (.getBindings ctx "js")
               bindings (.getMember env "bindings")]
           (doseq [k (.getMemberKeys bindings)] (.putMember globals k (.getMember bindings k)))
+          (script/install-java! ctx services)
           (let [v (.eval ctx (Source/create "js" ^String source))]
             (assoc (result v) :error nil)))
         (catch PolyglotException e

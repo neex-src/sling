@@ -40,11 +40,8 @@
     getProjectLocation: function () { return "/opt/openidm"; },
     getWorkingLocation: function () { return "/opt/openidm"; }
   };
-  var java = {
-    lang: { System: { currentTimeMillis: function () { return Date.now(); } }, String: function (x) { return String(x); } },
-    util: { UUID: { randomUUID: function () { return { toString: function () { return call("uuid", {}); } }; } } }
-  };
-  var bindings = { openidm: openidm, logger: logger, identityServer: identityServer, java: java };
+  var require = function (name) { throw { code: 500, message: "sling: require('" + name + "') is not modelled" }; };
+  var bindings = { openidm: openidm, logger: logger, identityServer: identityServer, require: require };
   Object.keys(vars).forEach(function (k) { bindings[k] = vars[k]; });
   return {
     bindings: bindings,

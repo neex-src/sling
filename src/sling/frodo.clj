@@ -173,6 +173,14 @@
 
 (def built-in #{"InnerTreeEvaluatorNode"})
 
+(def ^:private java-class
+  "A class named in a script: lower case packages, then the first capitalised segment (what follows
+  it, as in java.lang.Boolean.TRUE, is a member)."
+  #"\b(?:org|javax|com|java)(?:\.[a-z]\w*)+\.[A-Z]\w*")
+
+(defn- unmodelled [source]
+  (vec (sort (distinct (remove @script/java-classes (re-seq java-class source))))))
+
 (def ^:private legacy-marks
   [[#"\boutcome\s*=" "assigns `outcome` (legacy)"]
    [#"\bsharedState\b" "uses sharedState (legacy)"]
@@ -189,7 +197,7 @@
       {:script (:name meta) :id id :language (:language meta) :evaluatorVersion (:evaluatorVersion meta)
        :bindings (vec bindings)
        :legacy? (= "1.0" (:evaluatorVersion meta))
-       :java-classes (vec (sort (distinct (map second (re-seq #"\b((?:org|javax|com|java)\.[\w.]+\.[A-Z]\w*)" source)))))
+       :java-classes (vec (sort (distinct (re-seq java-class source))))
        :runs? (and (= "JAVASCRIPT" (:language meta)) (empty? no-library))
        :why (vec (concat (when (not= "JAVASCRIPT" (:language meta)) [(str "language " (:language meta))])
                          (for [l no-library] (str "library " (pr-str l) " is not in the export"))
@@ -214,17 +222,24 @@
             :scripts (vec scripts)
             :runnable? (and (empty? missing) (every? :runs? scripts) (every? (:trees t) inner))}))))
 
+(defn- journey-line
+  "One journey, its verdict first so `grep ^FAIL` picks the failures."
+  [{:keys [journey runnable? missing-nodes missing-inner scripts]}]
+  (str (if runnable? "RUNS  " "FAIL  ") journey
+       (when-not runnable?
+         (str " - " (str/join "; " (concat (when (seq missing-nodes) [(str "nodes: " (str/join ", " missing-nodes))])
+                                           (when (seq missing-inner) [(str "inner journeys missing: " (str/join ", " missing-inner))])
+                                           (for [s scripts :when (not (:runs? s))]
+                                             (str "script " (pr-str (:script s)) ": " (str/join ", " (:why s))))))))))
+
 (defn print-coverage [t]
   (let [rows (coverage t)
         nodes (frequencies (mapcat :missing-nodes rows))
         scripts (distinct (mapcat :scripts rows))]
-    (doseq [{:keys [journey runnable? missing-nodes scripts missing-inner]} rows]
-      (println (format "%-24s %s" journey (if runnable? "RUNS" "BLOCKED"))
-               (str/join "; " (concat (when (seq missing-nodes) [(str "nodes: " (str/join ", " missing-nodes))])
-                                      (when (seq missing-inner) [(str "inner journeys missing: " (str/join ", " missing-inner))])
-                                      (for [s scripts :when (not (:runs? s))] (str "script " (pr-str (:script s)) ": " (str/join ", " (:why s))))))))
+    (run! (comp println journey-line) rows)
     (println)
     (println (count (filter :runnable? rows)) "of" (count rows) "journeys run as exported.")
+    (run! (comp println journey-line) (remove :runnable? rows))
     (println "missing node types, by number of journeys that need them:")
     (doseq [[n c] (sort-by (comp - val) nodes)] (println (format "  %3d  %s" c n)))
     (when-let [missing (seq (sort (distinct (remove @script/java-classes (mapcat :java-classes scripts)))))]
@@ -238,21 +253,28 @@
 (def ^:private modelled-actions #{"external/rest call" "external/email send" "external/email sendTemplate"})
 
 (defn- idm-script-report
-  "What one IDM script needs: language, the openidm actions it calls, Java or require use."
+  "What one IDM script needs that is not here: language, source, actions, resources, classes,
+  modules."
   [what {:keys [type source file expressionTree]}]
   (let [src (or source "")
         file (when-not expressionTree file)
-        actions (for [[_ res act] (re-seq #"openidm\.action\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"']([^\"']+)[\"']" src)]
-                  (str (str/replace res #"/[^/]*$" (if (str/starts-with? res "external/") (str "/" (last (str/split res #"/"))) "")) " " act))
-        resources (distinct (map second (re-seq #"openidm\.\w+\(\s*[\"']([a-z]+/[\w-]+)" src)))
-        why (concat (when (and type (not= type "text/javascript")) [(str "language " type)])
-                    (when (and (str/blank? src) file) [(str "source in file " file ", not in the export")])
-                    (for [a (distinct actions) :when (not (modelled-actions a))
-                          :when (not (str/starts-with? a "endpoint"))] (str "action " a))
-                    (for [r resources :when (not (re-find #"^(managed|system|endpoint|external)/" r))] (str "resource " r))
-                    (when (re-find #"\brequire\(" src) ["require()"])
-                    (when (re-find #"\b(Packages|java\.|org\.forgerock\.)" src) ["Java classes"]))]
-    {:what what :runs? (empty? why) :why (vec (distinct why))}))
+        actions (for [[_ res act] (re-seq #"openidm\.action\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"']([^\"']+)[\"']" src)
+                      :when (not (re-find #"^(policy|recon|endpoint)\b" res))
+                      :when (not (modelled-actions (str res " " act)))]
+                  (str res " " act))
+        resources (for [[_ op res] (re-seq #"openidm\.(\w+)\(\s*[\"']([a-z]+/[\w-]+)" src)
+                        :when (not= op "action")
+                        :when (not (re-find #"^(managed|system|endpoint|external)/" res))
+                        :when (not (and (= res "repo/link") (#{"read" "query" "create" "delete"} op)))
+                        :when (not (and (= op "read") (str/starts-with? res "config/")))]
+                    (str op " " res))
+        why (distinct (concat (when (and type (not= type "text/javascript")) [(str "language " type)])
+                              (when (and (str/blank? src) file) [(str "source in file " file ", not in the export")])
+                              (for [a actions] (str "action " a))
+                              (for [r resources] (str "resource " r))
+                              (for [[_ m] (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" src)] (str "require " m))
+                              (for [c (unmodelled src)] (str "Java " c))))]
+    {:what what :runs? (empty? why) :why (vec why)}))
 
 (defn idm-coverage [t]
   (concat
@@ -271,9 +293,12 @@
 (defn print-idm-coverage [t]
   (let [rows (idm-coverage t)]
     (doseq [{:keys [what runs? why]} rows]
-      (println (format "%-60s %s" what (if runs? "RUNS" (str "BLOCKED " (str/join "; " why))))))
+      (println (str (if runs? "RUNS  " "FAIL  ") what (when-not runs? (str " - " (str/join "; " why))))))
     (println)
     (println (count (filter :runs? rows)) "of" (count rows) "IDM scripts (endpoints, managed object scripts, mapping scripts) run here.")
+    (when-let [needs (seq (frequencies (mapcat :why rows)))]
+      (println "what the others need, by number of scripts:")
+      (doseq [[need n] (sort-by (juxt (comp - val) key) needs)] (println (format "  %3d  %s" n need))))
     (println "mappings:" (str/join ", " (for [m (:mappings t)] (str (:name m) " (" (:source m) " -> " (:target m) ")"))))))
 
 (defn -main
@@ -290,5 +315,6 @@
     (when-let [s (seq (distinct (mapcat (comp :skipped :load-notes) tenants)))]
       (println "not read:" (str/join ", " s)))
     (when-let [s (seq (distinct (mapcat (comp :missing :load-notes) tenants)))]
-      (println "no value for:" (str/join ", " s))))
+      (println "no value for:" (str/join ", " s))
+      (println "missing:" (str (count s) ".") "${NAME} values come from" (str root "/.env") "or the environment.")))
   (shutdown-agents))
