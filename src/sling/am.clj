@@ -33,16 +33,18 @@
 (defn- universal-id [realm user-id] (str "id=" user-id ",ou=user,o=" realm ",ou=services,ou=am-config"))
 
 (defn- session-limits
-  "Seconds a session of `realm` may last and sit idle, nil = no limit."
-  [tenant realm]
-  (let [{:keys [maxSessionTime maxIdleTime]} (get-in (store/in-realm tenant realm) [:session-service :dynamic])]
+  "Seconds session `s` may last and sit idle, nil = no limit: its realm's session service, unless a
+  journey node set its own."
+  [tenant s]
+  (let [{:keys [maxSessionTime maxIdleTime]} (merge (get-in (store/in-realm tenant (:realm s)) [:session-service :dynamic])
+                                                    (:limits s))]
     {:max (some-> maxSessionTime (* 60)) :idle (some-> maxIdleTime (* 60))}))
 
 (defn live-session
   "The SSO session `id` while the realm's session service lets it live, else nil."
   [{:keys [sso tenant]} id]
   (when-let [s (get @sso id)]
-    (let [{:keys [max idle]} (session-limits @tenant (:realm s))
+    (let [{:keys [max idle]} (session-limits @tenant s)
           now (jwt/now)]
       (if (or (and max (> now (+ (:auth-time s) max)))
               (and idle (> now (+ (:last-seen s (:auth-time s)) idle))))
@@ -81,9 +83,9 @@
                          (web/json 200 {:username (:username s) :universalId (universal-id (:realm s) (:user-id s))
                                         :realm (str "/" (:realm s)) :latestAccessTime (str (java.time.Instant/now))
                                         :maxIdleExpirationTime (str (.plusSeconds (java.time.Instant/now)
-                                                                                   (or (:idle (session-limits @tenant (:realm s))) 1800)))
+                                                                                   (or (:idle (session-limits @tenant s)) 1800)))
                                         :maxSessionExpirationTime (str (.plusSeconds (java.time.Instant/ofEpochSecond (:auth-time s))
-                                                                                     (or (:max (session-limits @tenant (:realm s))) 43200)))
+                                                                                     (or (:max (session-limits @tenant s)) 43200)))
                                         :properties (or (:props s) {})})
                          (web/error 401 "Invalid session"))
       "logout" (if s

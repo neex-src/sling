@@ -11,7 +11,7 @@
 
   Assumed where the docs are silent: the generated OTP lives in transient `oneTimePassword` with
   shared `oneTimePasswordTimestamp`; OATH devices are kept on the user under
-  _meta/oathDeviceProfiles; resume links are <public-url>/am/XUI/?realm=/<r>&suspendedId=<id>."
+  _meta/oathDeviceProfiles (a new one waits in shared `oathDeviceProfile`, as documented); resume links are <public-url>/am/XUI/?realm=/<r>&suspendedId=<id>."
   (:require [clojure.string :as str]
             [sling.engine :as engine]
             [sling.idm :as idm]
@@ -48,7 +48,11 @@
     (str (apply str (repeat (- digits (count code)) "0")) code)))
 
 (defn- mac-alg [cfg] (case (:totpHashAlgorithm cfg) "HMAC_SHA256" "HmacSHA256" "HMAC_SHA512" "HmacSHA512" "HmacSHA1"))
-(defn- digits [cfg] (case (str (:passwordLength cfg)) "EIGHT_DIGITS" 8 6))
+(defn- digits
+  "The code length: exports hold it as \"6\" or \"SIX_DIGITS\"."
+  [cfg]
+  (let [n (str (:passwordLength cfg))]
+    (or (parse-long n) ({"EIGHT_DIGITS" 8} n) 6)))
 
 (defn totp
   "The TOTP code for `secret-hex` now (or `step-offset` steps away)."
@@ -66,6 +70,10 @@
       (or (some->> (get-in session [:shared "_id"]) (idm/read-obj store type))
           (some->> (get-in session [:shared "username"]) (idm/find-by store type :userName))))))
 
+(defn- localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
+
+(def ^:private pending-device "oathDeviceProfile")
+
 (defn- save-device! [tenant session user device]
   (idm/patch! (get-in tenant [:services :idm]) (users-of tenant session) (:_id user)
               [{:operation "replace" :field "/_meta/oathDeviceProfiles"
@@ -77,40 +85,62 @@
       (nil? u) {:outcome "failureOutcome"}
       (seq inputs) (if (:postponeDeviceProfileStorage config)
                      {:outcome "successOutcome"}   ; OathDeviceStorageNode saves it
-                     (do (save-device! tenant session u (get-in session [:shared "sling.oathPending"]))
-                         {:outcome "successOutcome" :shared {"sling.oathPending" nil}}))
+                     (do (save-device! tenant session u (get-in session [:shared pending-device]))
+                         {:outcome "successOutcome" :shared {pending-device nil}}))
       :else
       (let [secret (bytes->hex (let [b (byte-array (max 20 (quot (or (:minSharedSecretLength config) 32) 2)))] (.nextBytes rng b) b))
-            label (if (= "EMAIL_ADDRESS" (:accountName config)) (:mail u) (:userName u))
-            uri (str "otpauth://totp/" (or (:issuer config) "ForgeRock") ":" label
-                     "?secret=" (base32 (hex->bytes secret)) "&issuer=" (or (:issuer config) "ForgeRock")
-                     "&digits=" (digits config) "&period=" (or (:totpTimeInterval config) 30))
-            device {:uuid (str (random-uuid)) :deviceName "OATH Device" :sharedSecret secret :algorithm (or (:algorithm config) "TOTP")}]
+            label (or (when (= "EMAIL_ADDRESS" (:accountName config)) (not-empty (:mail u))) (:userName u))
+            issuer (or (:issuer config) "ForgeRock")
+            counted? (= "HOTP" (:algorithm config))
+            uri (str "otpauth://" (if counted? "hotp" "totp") "/" issuer ":" label
+                     "?secret=" (base32 (hex->bytes secret)) "&issuer=" issuer "&digits=" (digits config)
+                     (if counted? "&counter=0" (str "&period=" (or (:totpTimeInterval config) 30))))
+            device (cond-> {:uuid (str (random-uuid)) :deviceName "OATH Device" :sharedSecret secret
+                            :algorithm (if counted? "HOTP" "TOTP") :digits (digits config)}
+                     counted? (assoc :counter 0))]
         (outside/send-mail! (:services tenant) {:kind "oath-registration" :to (:userName u) :uri uri :secret secret})
-        {:shared {"sling.oathPending" device}
-         :callbacks [{:type "TextOutputCallback" :args {:messageType 0 :message "Scan the QR code image below with the ForgeRock Authenticator app to register your device with your login."}}
+        {:shared {pending-device device}
+         :callbacks [{:type "TextOutputCallback"
+                      :args {:messageType 0 :message (or (not-empty (localized (:scanQRCodeMessage config)))
+                                                         "Scan the QR code image below with the ForgeRock Authenticator app to register your device with your login.")}}
                      {:type "HiddenValueCallback" :args {:id "mfaDeviceRegistration" :value uri}}
                      {:type "ConfirmationCallback" :args {:prompt "" :options ["Next"]}}]}))))
 
 (defmethod engine/run-node "OathDeviceStorageNode" [{:keys [tenant session]}]
   (let [u (current-user tenant session)
-        device (get-in session [:shared "sling.oathPending"])]
+        device (get-in session [:shared pending-device])]
     (if (and u device)
       (do (save-device! tenant session u device)
-          {:outcome "successOutcome" :shared {"sling.oathPending" nil}})
+          {:outcome "successOutcome" :shared {pending-device nil}})
       {:outcome "failureOutcome"})))
+
+(defn- matched
+  "`device` when `code` is one of its codes: an HOTP device comes back with its counter moved past it."
+  [config code {:keys [sharedSecret counter] :as device}]
+  (let [alg (mac-alg config)
+        n (or (:digits device) 6)]
+    (if counter
+      (some (fn [c] (when (= code (hotp sharedSecret c n alg)) (assoc device :counter (inc c))))
+            (range counter (+ counter (or (:hotpWindowSize config) 100))))
+      (let [steps (or (:totpTimeSteps config) 2)
+            now (quot (jwt/now) (or (:totpTimeInterval config) 30))]
+        (when (some #(= code (hotp sharedSecret (+ now %) n alg)) (range (- steps) (inc steps)))
+          device)))))
 
 (defmethod engine/run-node "OathTokenVerifierNode" [{:keys [tenant session config inputs]}]
   (let [u (current-user tenant session)
-        devices (get-in u [:_meta :oathDeviceProfiles])]
+        devices (vec (get-in u [:_meta :oathDeviceProfiles]))]
     (cond
       (empty? devices) {:outcome "notRegisteredOutcome" :shared {"mfaMethod" "oath"}}
       (seq inputs)
       (let [code (str (:value (first inputs)))
-            steps (or (:totpTimeSteps config) 2)
-            ok? (some (fn [d] (some #(= code (totp (:sharedSecret d) config %)) (range (- steps) (inc steps)))) devices)]
-        {:outcome (if ok? "successOutcome" "failureOutcome")})
-      :else {:callbacks [{:type "NameCallback" :args {:prompt "Enter verification code"}}]})))
+            [i used] (some (fn [[i d]] (some->> (matched config code d) (vector i))) (map-indexed vector devices))]
+        (when (:counter used)
+          (idm/patch! (get-in tenant [:services :idm]) (users-of tenant session) (:_id u)
+                      [{:operation "replace" :field "/_meta/oathDeviceProfiles" :value (assoc devices i used)}]))
+        {:outcome (if used "successOutcome" "failureOutcome")})
+      :else {:callbacks [{:type "NameCallback" :args {:prompt "Enter verification code"}}
+                         {:type "ConfirmationCallback" :args {:prompt "" :options ["Submit"]}}]})))
 
 ;; ---- one-time passwords by mail and SMS ----------------------------------------------------
 
@@ -119,23 +149,27 @@
         code (apply str (repeatedly n #(.nextInt rng 10)))]
     {:outcome "outcome" :transient {"oneTimePassword" code} :shared {"oneTimePasswordTimestamp" (jwt/now)}}))
 
-(defn- localized [m] (if (map? m) (or (:en m) (first (vals m))) m))
-
-(defn- send-otp [kind addr-attrs default-attr {:keys [tenant session config]}]
+(defn- send-otp [kind addr-key default-attr {:keys [tenant session config]}]
   (let [u (current-user tenant session)
-        attr (keyword (or (some #(get config %) addr-attrs) default-attr))
-        to (or (get u attr) (get-in session [:shared "objectAttributes" attr]))
+        profile (fn [attr] (let [k (keyword attr)] (or (get u k) (get-in session [:shared "objectAttributes" k]))))
+        attr (or (not-empty (get config addr-key)) default-attr)
+        ;; a text message is a mail to the carrier's gateway
+        to (when-let [a (profile attr)]
+             (if (= kind "sms")
+               (str a "@" (or (some-> (not-empty (:mobileCarrierAttributeName config)) profile not-empty) "txt.att.net"))
+               a))
         code (get-in session [:transient "oneTimePassword"])]
     (if (and to code)
       (do (outside/send-mail! (:services tenant)
-                              {:kind kind :to to :subject (localized (or (:smsSubject config) (:emailSubject config))) :otp code
+                              {:kind kind :to to :from (:fromEmailAddress config) :otp code
+                               :subject (localized (or (:smsSubject config) (:emailSubject config)))
                                :body (str/replace (or (localized (or (:smsContent config) (:emailContent config))) "Your one-time password: {{OTP}}") "{{OTP}}" code)})
           {:outcome "outcome"})
       {:error (str "no " (if (= kind "sms") "phone number" "mail address") " or no generated password to send")})))
 
-(defmethod engine/run-node "OneTimePasswordSmtpSenderNode" [ctx] (send-otp "email" [:emailAttribute] "mail" ctx))
-(defmethod engine/run-node "OneTimePasswordSmsSenderNode" [ctx] ;; the export key for the phone attribute is not in the docs; these are the likely spellings
-  (send-otp "sms" [:mobilePhoneAttributeName :mobilePhoneNumberAttributeName :phoneNumberAttribute] "telephoneNumber" ctx))
+(defmethod engine/run-node "OneTimePasswordSmtpSenderNode" [ctx] (send-otp "email" :emailAttribute "mail" ctx))
+(defmethod engine/run-node "OneTimePasswordSmsSenderNode" [ctx]
+  (send-otp "sms" :mobilePhoneAttributeName "telephoneNumber" ctx))
 
 (defmethod engine/run-node "OneTimePasswordCollectorDecisionNode" [{:keys [config session inputs]}]
   (if (seq inputs)
@@ -164,4 +198,5 @@
         (do (outside/send-mail! (:services tenant) {:kind "email" :to to :template (:emailTemplateName config)
                                                     :subject (localized (:subject tpl)) :resumeURI uri
                                                     :body (render (localized (:message tpl)) obj)})
-            {:suspend {:id id :message (localized (:emailSuspendMessage config))}})))))
+            {:suspend {:id id :message (localized (:emailSuspendMessage config))
+                       :minutes (:suspendDuration config)}})))))

@@ -7,7 +7,7 @@
             [sling.device]
             [sling.engine :as engine]
             [sling.idm :as idm]
-            [sling.mfa]
+            [sling.mfa :as mfa]
             [sling.nodes])
   (:import (java.security KeyPairGenerator MessageDigest Signature)
            (java.security.spec ECGenParameterSpec)
@@ -35,9 +35,33 @@
                                         :existing {"UserId" "ana"}))))
     (is (= [{:name "seen" :value "1"}] (:cookies (step t "SetCustomCookieNode" {:name "seen" :value "1"}))))
     (is (= "https://x.test/no" (:failure-url (step t "SetFailureUrlNode" {:failureUrl "https://x.test/no"}))))
-    (let [started (:shared (step t "TimerStartNode" {:startTimeAttribute "t0"}))]
+    (let [started (:shared (step t "TimerStartNode" {:startTimeProperty "t0"}))]
       (is (number? (get started "t0")))
-      (is (= "outcome" (:outcome (step t "TimerStopNode" {:startTimeAttribute "t0"} :shared started)))))))
+      (is (= "outcome" (:outcome (step t "TimerStopNode" {:startTimeProperty "t0" :metricKey "m"} :shared started)))))
+    (is (= {:maxSessionTime 10} (:session-limits (step t "SetSessionPropertiesNode" {:maxSessionTime 10}))))))
+
+(deftest retry-limit
+  (let [t (tenant)
+        outcomes (fn [config] (for [_ (range 4)] (:outcome (step t "RetryLimitDecisionNode" config :shared ana))))]
+    (testing "counted on the user unless the node says not to; three retries, then no more"
+      (is (= ["Retry" "Retry" "Retry" "Reject"] (vec (outcomes {:retryLimit 3}))))
+      (is (= 4 (:retryLimitNodeCount (user t))))
+      (is (:error (step t "RetryLimitDecisionNode" {}))))
+    (testing "counted in state"
+      (let [config {:_id "r" :retryLimit 1 :incrementUserAttributeOnFailure false}
+            one (step t "RetryLimitDecisionNode" config)]
+        (is (= "Retry" (:outcome one)))
+        (is (= "Reject" (:outcome (step t "RetryLimitDecisionNode" config :shared (:shared one)))))))))
+
+(deftest headers-and-connector-credentials
+  (let [t (tenant)
+        login (fn [user pw] (engine/run-node
+                             {:type "ZeroPageLoginNode" :config {} :tenant t
+                              :session {:request {:headers {"x-openam-username" [user] "x-openam-password" [pw]}}}}))]
+    (is (= {"username" "ana"} (:shared (login "=?UTF-8?B?YW5h?=" "pw"))))
+    (is (= "noCredentials" (:outcome (login "ana" " "))))
+    (is (= "AUTHENTICATED" (:outcome (step t "PassthroughAuthenticationNode" {:identityAttribute "uid" :passwordAttribute "secret"}
+                                           :shared {"uid" "ana"} :transient {"secret" "pw"}))))))
 
 (deftest polling-wait
   (let [t (tenant)
@@ -107,9 +131,39 @@
       (let [t (assoc t :scripts {"m" {:meta {:name "match" :evaluatorVersion "1.0" :language "JAVASCRIPT"}
                                       :source "outcome = deviceProfilesDao.getDeviceProfiles('ana', 'alpha').size() === 1 ? 'true' : 'false';"}})]
         (is (= "true" (:outcome (step t "DeviceMatchNode" {:useScript true :script "m"} :shared ana))))))
+    (testing "collect and save settings"
+      (is (:error (step t "DeviceProfileCollectorNode" {:maximumSize "1"}
+                        :answers [(json/generate-string {:identifier (apply str (repeat 2000 "x"))})])))
+      (doseq [id ["d2" "d3"]]
+        (step t "DeviceSaveNode" {:maxSavedProfiles 2 :saveDeviceMetadata false :variableName "label"}
+              :shared (assoc ana "label" "laptop" "forgeRock.device.profile" {"identifier" id "metadata" {"a" 1}})))
+      (let [saved (get-in (user t) [:_meta :deviceProfiles])]
+        (is (= ["d2" "d3"] (sort (map :identifier saved))))
+        (is (= ["laptop" nil] ((juxt :alias :metadata) (last saved))))))
     (is (= "successOutcome" (:outcome (step t "OathDeviceStorageNode" {}
-                                            :shared (assoc ana "sling.oathPending" {:uuid "o1" :sharedSecret "00"})))))
+                                            :shared (assoc ana "oathDeviceProfile" {:uuid "o1" :sharedSecret "00"})))))
     (is (= ["o1"] (map :uuid (get-in (user t) [:_meta :oathDeviceProfiles]))))))
+
+(deftest oath-codes-and-text-messages
+  (let [sent (atom [])
+        t (assoc-in (tenant) [:services :outbox] sent)
+        register (fn [config] (let [r (step t "OathRegistrationNode" config :shared ana)]
+                                (step t "OathRegistrationNode" config :shared (merge ana (:shared r)) :answers ["0"])
+                                (:secret (last @sent))))
+        verify (fn [config code] (:outcome (step t "OathTokenVerifierNode" config :shared ana :answers [code])))]
+    (testing "eight digits, set where the device was registered"
+      (let [secret (register {:passwordLength "8"})]
+        (is (= "successOutcome" (verify {} (mfa/totp secret {:passwordLength "8"} 0))))))
+    (testing "counter codes work once"
+      (idm/patch! (get-in t [:services :idm]) "alpha_user" "u1" [{:operation "replace" :field "/_meta/oathDeviceProfiles" :value []}])
+      (let [code (mfa/hotp (register {:algorithm "HOTP"}) 3 6 "HmacSHA1")]
+        (is (= "successOutcome" (verify {:algorithm "HOTP"} code)))
+        (is (= "failureOutcome" (verify {:algorithm "HOTP"} code)))))
+    (testing "a text message goes to the carrier's gateway"
+      (idm/patch! (get-in t [:services :idm]) "alpha_user" "u1" [{:operation "replace" :field "/telephoneNumber" :value "+1555"}
+                                                                  {:operation "replace" :field "/carrier" :value "sms.test"}])
+      (step t "OneTimePasswordSmsSenderNode" {:mobileCarrierAttributeName "carrier"} :shared ana :transient {"oneTimePassword" "1"})
+      (is (= "+1555@sms.test" (:to (last @sent)))))))
 
 ;; ---- passkeys ------------------------------------------------------------------------------
 
@@ -161,6 +215,21 @@
           sign-in (fn [value] (:outcome (step t "WebAuthnAuthenticationNode" {} :shared (merge ana (:shared ask))
                                               :answers [value])))]
       (is (= "success" (sign-in (answer (:shared ask)))))
+      (testing "the sign count did not move"
+        (is (= "signCountMismatch" (:outcome (step t "WebAuthnAuthenticationNode" {:detectSignCountMismatch true}
+                                                   :shared (merge ana (:shared ask)) :answers [(answer (:shared ask))])))))
+      (testing "what the platform SDK reads, and the handle as it stores it"
+        (let [data (-> register :callbacks first :args :output :data)]
+          (is (every? #(string? (% data)) [:pubKeyCredParams :authenticatorSelection :relyingPartyId])))
+        (is (= "success" (:outcome (step t "WebAuthnAuthenticationNode" {} :shared (:shared ask)
+                                         :answers [(str (answer (:shared ask)) (.encodeToString (Base64/getEncoder) (.getBytes "u1")))])))))
+      (testing "no more passkeys than the node allows"
+        (is (= "exceedDeviceLimit" (:outcome (step t "WebAuthnRegistrationNode" {:maxSavedDevices 1}
+                                                   :shared (merge ana (:shared register)) :answers [registered])))))
+      (testing "kept in state for the storage node"
+        (let [r (step t "WebAuthnRegistrationNode" {:postponeDeviceProfileStorage true}
+                      :shared (merge ana (:shared register)) :answers [registered])]
+          (is (= "success" (:outcome (step t "WebAuthnDeviceStorageNode" {} :shared ana :transient (:transient r)))))))
       (testing "another challenge, or no passkey at all"
         (is (= "failure" (sign-in (answer {"sling.challenge" "other"}))))
         (is (= "unsupported" (sign-in "unsupported")))

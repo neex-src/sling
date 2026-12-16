@@ -32,8 +32,12 @@
 
 (defmethod engine/run-node "DeviceProfileCollectorNode" [{:keys [config inputs]}]
   (if (seq inputs)
-    (let [p (try (json/parse-string (str (:value (first inputs)))) (catch Exception _ nil))]
-      (cond-> {:outcome "outcome"} (map? p) (assoc :shared {profile-key p})))
+    (let [raw (str (:value (first inputs)))
+          kb (or (parse-long (str (:maximumSize config))) 3)
+          p (try (json/parse-string raw) (catch Exception _ nil))]
+      (if (> (count (.getBytes raw "UTF-8")) (* 1024 kb))
+        {:error (str "the device profile is over " kb " KB")}
+        (cond-> {:outcome "outcome"} (map? p) (assoc :shared {profile-key p}))))
     {:callbacks [{:type "DeviceProfileCallback"
                   :args {:output {:metadata (boolean (:deviceMetadata config)) :location (boolean (:deviceLocation config))
                                   :message (str (nodes/localized (:message config)))}
@@ -71,13 +75,22 @@
                         (<= (differences (:metadata saved) (:metadata seen)) (or (:acceptableVariance config) 0)) "true"
                         :else "false")}))))
 
-(defmethod engine/run-node "DeviceSaveNode" [{:keys [session] :as ctx}]
+(defmethod engine/run-node "DeviceSaveNode" [{:keys [session config] :as ctx}]
   (let [u (nodes/the-user ctx)
         seen (seen-profile session)]
     (when (and u seen)
-      (keep! ctx u :deviceProfiles
-             (conj (vec (remove #(= (:identifier %) (:identifier seen)) (kept u :deviceProfiles)))
-                   (assoc seen :lastSelectedDate (* 1000 (jwt/now)))))))
+      (let [alias (get-in session [:shared (:variableName config)])
+            device (cond-> (assoc seen :lastSelectedDate (* 1000 (jwt/now)))
+                     alias (assoc :alias alias)
+                     (false? (:saveDeviceMetadata config)) (dissoc :metadata)
+                     (false? (:saveDeviceLocation config)) (dissoc :location))
+            others (remove #(= (:identifier %) (:identifier seen)) (kept u :deviceProfiles))
+            limit (:maxSavedProfiles config)
+            ;; over the limit the least recently used go
+            others (if (and limit (pos? limit))
+                     (take (dec limit) (sort-by #(or (:lastSelectedDate %) 0) > others))
+                     others)]
+        (keep! ctx u :deviceProfiles (conj (vec others) device)))))
   {:outcome "outcome"})
 
 ;; ---- CBOR and authenticator data -----------------------------------------------------------
@@ -169,6 +182,20 @@
                    (log/line (:services tenant) "passkey" (ex-message e))
                    {:outcome "failure"})))))
 
+(defn- signed-bytes
+  "A credential id as the platform lists it: signed byte values."
+  [credential-id]
+  (vec (.decode (Base64/getUrlDecoder) ^String credential-id)))
+
+(defn- descriptors [user]
+  (vec (for [d (kept user :webauthnDeviceProfiles)] {:type "public-key" :id (signed-bytes (:credentialId d))})))
+
+(defn- descriptor-text
+  "The same list in the string form older front ends parse."
+  [ds]
+  (str/join "," (for [{:keys [id]} ds]
+                  (str "{ \"type\": \"public-key\", \"id\": new Int8Array([" (str/join "," id) "]).buffer }"))))
+
 (defn- requirement [config] (str/lower-case (or (:userVerificationRequirement config) "preferred")))
 
 (defn- timeout-ms [config] (str (* 1000 (or (:timeout config) 60))))
@@ -180,13 +207,23 @@
                     (#{"PLATFORM" "CROSS_PLATFORM"} (:authenticatorAttachment config))
                     (assoc :authenticatorAttachment (str/replace (str/lower-case (:authenticatorAttachment config)) "_" "-"))
                     (:requiresResidentKey config) (assoc :residentKey "required" :requireResidentKey true))
-        params (vec (for [a algs :let [n ({"ES256" -7 "RS256" -257} a)] :when n] {:type "public-key" :alg n}))]
+        params (vec (for [a algs :let [n ({"ES256" -7 "RS256" -257} a)] :when n] {:type "public-key" :alg n}))
+        excluded (if (:excludeCredentials config) (descriptors user) [])
+        shown (some->> (not-empty (:displayNameSharedState config)) (get (:shared session)))]
+    ;; each option goes out twice, as a string and as data: the platform SDK reads the strings
     (ceremony c {:_action "webauthn_registration"
                  :attestationPreference (str/lower-case (or (:attestationPreference config) "none"))
-                 :userName (:userName user) :displayName (or (not-empty (:cn user)) (:userName user))
+                 :userName (:userName user) :displayName (or (not-empty shown) (not-empty (:cn user)) (:userName user))
                  :userId (b64 (.getBytes (str (:_id user)) "UTF-8"))
-                 :relyingPartyName (or (:relyingPartyName config) "ForgeRock") :_relyingPartyId rp
-                 :_authenticatorSelection selection :_pubKeyCredParams params :timeout (timeout-ms config)})))
+                 :relyingPartyName (or (:relyingPartyName config) "ForgeRock")
+                 :relyingPartyId (str "id: \"" rp "\",") :_relyingPartyId rp
+                 :authenticatorSelection (json/generate-string selection) :_authenticatorSelection selection
+                 :pubKeyCredParams (json/generate-string params) :_pubKeyCredParams params
+                 :excludeCredentials (descriptor-text excluded) :_excludeCredentials excluded
+                 :timeout (timeout-ms config) :supportsJsonResponse true})))
+
+(defn- sign-count [^bytes auth-data]
+  (reduce (fn [n i] (+ (* 256 n) (bit-and (aget auth-data i) 0xff))) 0 (range 33 37)))
 
 (defn- credential [^bytes attestation cred-id rp config]
   (let [[o _] (cbor attestation 0)
@@ -196,10 +233,20 @@
     (let [n (+ (* 256 (bit-and (aget a 53) 0xff)) (bit-and (aget a 54) 0xff))
           id (jwt/b64url (Arrays/copyOfRange a 55 (+ 55 n)))]
       (need (= id cred-id) "credential ids differ")
-      {:credentialId id :publicKey (cose->jwk (first (cbor a (+ 55 n))))})))
+      {:credentialId id :publicKey (cose->jwk (first (cbor a (+ 55 n)))) :signCount (sign-count a)})))
+
+(defn- full?
+  "Whether one passkey more would pass the node's limit (0 or none: no limit)."
+  [user {:keys [maxSavedDevices]}]
+  (boolean (and maxSavedDevices (pos? maxSavedDevices) (>= (count (kept user :webauthnDeviceProfiles)) maxSavedDevices))))
+
+(defn- store-passkey! [ctx user device]
+  (keep! ctx user :webauthnDeviceProfiles (conj (kept user :webauthnDeviceProfiles) device)))
 
 (defmethod engine/run-node "WebAuthnRegistrationNode" [{:keys [session config inputs] :as ctx}]
-  (let [u (nodes/the-user ctx)]
+  (let [u (nodes/the-user ctx)
+        ;; with the device data kept in state, the storage node does the saving and the limit
+        later? (:postponeDeviceProfileStorage config)]
     (cond
       (nil? u) {:outcome "failure"}
       (empty? inputs) (registration-request config session u (challenge))
@@ -209,27 +256,38 @@
                             _ (check-client client-data "webauthn.create" (get-in session [:shared "sling.challenge"]) rp config)
                             device (assoc (credential (int8s attestation) cred-id rp config)
                                           :deviceName (or device-name "Passkey") :uuid (str (random-uuid)))]
-                        (if (:postponeDeviceProfileStorage config)
-                          {:outcome "success" :shared {"sling.passkeyPending" device}}
-                          (do (keep! ctx u :webauthnDeviceProfiles (conj (kept u :webauthnDeviceProfiles) device))
-                              {:outcome "success"}))))))))
+                        (cond
+                          later? {:outcome "success" :transient {"webauthnDeviceData" device}}
+                          ;; the export id of this outcome is in no public source
+                          (full? u config) {:outcome "exceedDeviceLimit"}
+                          :else (do (store-passkey! ctx u device) {:outcome "success"}))))))))
 
-(defmethod engine/run-node "WebAuthnDeviceStorageNode" [{:keys [session] :as ctx}]
+(defmethod engine/run-node "WebAuthnDeviceStorageNode" [{:keys [session config] :as ctx}]
   (let [u (nodes/the-user ctx)
-        device (get-in session [:shared "sling.passkeyPending"])]
-    (if (and u device)
-      (do (keep! ctx u :webauthnDeviceProfiles (conj (kept u :webauthnDeviceProfiles) device))
-          {:outcome "success" :shared {"sling.passkeyPending" nil}})
-      {:outcome "failure"})))
+        device (get-in session [:transient "webauthnDeviceData"])]
+    (cond
+      (not (and u device)) {:outcome "failure"}
+      (full? u config) {:outcome "exceedDeviceLimit"}
+      :else (do (store-passkey! ctx u device) {:outcome "success"}))))
 
 (defn- authentication-request [config session user c]
-  (ceremony c {:_action "webauthn_authentication"
-               :_relyingPartyId (rp-id config session)
-               :userVerification (requirement config)
-               :timeout (timeout-ms config)
-               :_allowCredentials (vec (for [d (kept user :webauthnDeviceProfiles)]
-                                         {:type "public-key"
-                                          :id (vec (.decode (Base64/getUrlDecoder) ^String (:credentialId d)))}))}))
+  (let [rp (rp-id config session)
+        allowed (descriptors user)]
+    (ceremony c {:_action "webauthn_authentication"
+                 :relyingPartyId (str "rpId: \"" rp "\",") :_relyingPartyId rp
+                 :userVerification (requirement config)
+                 :timeout (timeout-ms config)
+                 :allowCredentials (descriptor-text allowed) :_allowCredentials allowed
+                 :supportsJsonResponse true})))
+
+(defn- handle-user
+  "The passkey's name. The platform SDK stores the base64 text of the id as the handle, a page
+  that decodes it first stores the id."
+  [store type handle]
+  (when (not-empty handle)
+    (or (idm/read-obj store type handle)
+        (try (idm/read-obj store type (String. (.decode (Base64/getDecoder) ^String handle) "UTF-8"))
+             (catch IllegalArgumentException _ nil)))))
 
 (defmethod engine/run-node "WebAuthnAuthenticationNode" [{:keys [tenant session config inputs] :as ctx}]
   ;; with a passkey that names its user nobody has to be identified first
@@ -241,7 +299,7 @@
       (answered ctx (fn [[client-data auth-data signature cred-id user-handle]]
                       (let [rp (rp-id config session)
                             type (nodes/identity-type tenant session config)
-                            u (or u (some->> user-handle not-empty (idm/read-obj (get-in tenant [:services :idm]) type)))
+                            u (or u (handle-user (get-in tenant [:services :idm]) type user-handle))
                             device (first (filter #(= cred-id (:credentialId %)) (kept u :webauthnDeviceProfiles)))
                             a (int8s auth-data)]
                         (need device "a passkey this user does not have")
@@ -251,4 +309,17 @@
                                               (byte-array (concat a (sha256 (.getBytes ^String client-data "UTF-8"))))
                                               (int8s signature))
                               "bad signature")
-                        {:outcome "success" :shared {"username" (:userName u) "_id" (:_id u)}}))))))
+                        (let [n (sign-count a)]
+                          (if (and (:detectSignCountMismatch config) (pos? n) (<= n (:signCount device 0)))
+                            ;; this id too is in no public source
+                            {:outcome "signCountMismatch"}
+                            (do (keep! ctx u :webauthnDeviceProfiles
+                                       (mapv #(if (= cred-id (:credentialId %)) (assoc % :signCount n) %)
+                                             (kept u :webauthnDeviceProfiles)))
+                                (let [flag #(pos? (bit-and (aget a 32) %))]
+                                  {:outcome "success"
+                                   :shared {"username" (:userName u) "_id" (:_id u)
+                                            "webauthnDeviceUuid" (:uuid device) "webauthnDeviceName" (:deviceName device)}
+                                   :transient {"webauthnAssertionInfo"
+                                               {"flags" {"UP" (flag 0x01) "UV" (flag 0x04) "BE" (flag 0x08)
+                                                         "BS" (flag 0x10) "AT" (flag 0x40) "ED" (flag 0x80)}}}}))))))))))

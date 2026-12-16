@@ -76,8 +76,8 @@
              (:preferences (idm/read-obj (:idm *srv*) "alpha_user" "3f9a2b1c-0000-4000-8000-000000000001"))))))
   (testing "guests skip it"
     (is (= "guest" (-> (login* "dan" "Dan-pw-123") :body :_sling :trace (nth 3) :outcome))))
-  (testing "three wrong passwords lock the account, and then even the right one is refused"
-    (let [r (login* "dan" "x" "dan" "x" "dan" "x")]
+  (testing "three retries, the fourth wrong password locks the account, and then even the right one is refused"
+    (let [r (login* "dan" "x" "dan" "x" "dan" "x" "dan" "x")]
       (is (= 401 (:status r)))
       (is (= "inactive" (:accountStatus (idm/find-by (:idm *srv*) "alpha_user" :userName "dan"))))
       (is (= "LOCKED" (-> (login* "dan" "Dan-pw-123") :body :_sling :trace last :outcome))))))
@@ -308,17 +308,17 @@
                             (case (mapv :type cbs)
                               ["NameCallback" "PasswordCallback"] ["ana" "Ana-pw-123"]
                               ["TextOutputCallback" "HiddenValueCallback" "ConfirmationCallback"] [(get-in cbs [1 :output 0 :value]) 0]
-                              ["NameCallback"] [(code)])))
+                              ["NameCallback" "ConfirmationCallback"] [(code) 0])))
         secret #(:secret (last (filter (comp #{"oath-registration"} :kind) (outbox))))]
     (testing "first time: register (the QR's otpauth URI is in the hidden value), then a real TOTP code"
       (let [r (drive (svc "OathLogin") (answer #(mfa/totp (secret))))]
         (is (= 200 (:status r)))
-        (is (= [["NameCallback" "PasswordCallback"] ["TextOutputCallback" "HiddenValueCallback" "ConfirmationCallback"] ["NameCallback"]]
+        (is (= [["NameCallback" "PasswordCallback"] ["TextOutputCallback" "HiddenValueCallback" "ConfirmationCallback"] ["NameCallback" "ConfirmationCallback"]]
                (butlast (:rounds r))))
         (is (str/starts-with? (:uri (last (outbox))) "otpauth://totp/sling:ana?secret="))))
     (testing "next time straight to the code; a wrong one fails"
       (let [r (drive (svc "OathLogin") (answer #(mfa/totp (secret))))]
-        (is (= [["NameCallback" "PasswordCallback"] ["NameCallback"]] (butlast (:rounds r))))
+        (is (= [["NameCallback" "PasswordCallback"] ["NameCallback" "ConfirmationCallback"]] (butlast (:rounds r))))
         (is (= 200 (:status r))))
       (is (= 401 (:status (drive (svc "OathLogin") (answer (constantly "000000")))))))))
 
@@ -345,6 +345,16 @@
         (is (= 200 (:status (call "POST" auth :body {:authId (get-in r2 [:body :authId]) :callbacks (engine/answer cbs ["New-pw-456"])}))))
         (is (= 200 (:status (login* "ana" "New-pw-456"))))
         (is (= 401 (:status (call "POST" auth :query {"suspendedId" sid}))) "a link works once")))))
+
+(deftest a-suspended-link-expires
+  (let [t (store/in-realm @(:tenant *srv*) "alpha")
+        suspend (some (fn [[id n]] (when (= "EmailSuspendNode" (:nodeType n)) (name id))) (get-in t [:trees "ResetPassword" :nodes]))]
+    (swap! (:tenant *srv*) assoc-in [:realms "alpha" :nodes suspend :suspendDuration] 5)
+    (drive (svc "ResetPassword") (constantly ["ana"]))
+    (let [sid (second (re-find #"suspendedId=(\w+)" (:resumeURI (last (outbox)))))
+          later (+ (jwt/now) 301)]
+      (with-redefs [jwt/now (constantly later)]
+        (is (= 401 (:status (call "POST" auth :query {"suspendedId" sid}))))))))
 
 (defn- json-server
   "Serve one JSON document on a real local port (a jwks_uri)."
@@ -517,5 +527,5 @@
                 [{:operation "replace" :field "/telephoneNumber" :value "+40700000001"}])
     (let [r (drive (svc "SmsOtp") (fn [cbs] (if (= 2 (count cbs)) ["dan" "Dan-pw-123"] [(:otp (last (outbox)))])))]
       (is (= 200 (:status r)))
-      (is (= {:kind "sms" :to "+40700000001"} (select-keys (last (outbox)) [:kind :to])))
+      (is (= {:kind "sms" :to "+40700000001@txt.att.net"} (select-keys (last (outbox)) [:kind :to])))
       (is (re-find #"^Code: \d{6}$" (:body (last (outbox))))))))
