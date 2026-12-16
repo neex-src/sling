@@ -124,8 +124,15 @@
     (try
       (binding [*srv* srv]
         (testing "no session: sent to the login page, with the way back"
-          (let [loc (get-in (call "GET" (str oauth "/authorize") :query q) [:headers "Location"])]
-            (is (str/includes? loc "/am/XUI/?realm=/alpha&goto="))))
+          (let [loc #(get-in (call "GET" (str oauth "/authorize") :query %) [:headers "Location"])]
+            (is (str/includes? (loc q) "/am/XUI/?realm=/alpha&goto="))
+            (testing "or to the tenant's own login UI, filled in as Ping fills its template"
+              (swap! (:tenant srv) assoc-in [:services :login-url]
+                     "http://localhost:4200/?goto=${goto}<#if acrValues??>&acr_values=${acrValues}</#if><#if realm??>&realm=${realm}</#if>")
+              (is (str/starts-with? (loc q) "http://localhost:4200/?goto=http%3A%2F%2F"))
+              (is (str/ends-with? (loc q) "&realm=%2Falpha"))
+              (is (str/includes? (loc (assoc q "acr_values" "Login")) "&acr_values=Login&realm="))
+              (swap! (:tenant srv) update :services dissoc :login-url))))
         (let [cookie (-> (login* "ana" "Ana-pw-123") (get-in [:headers "Set-Cookie"]) first (str/split #";") first)
               loc (get-in (call "GET" (str oauth "/authorize") :query q :headers {"Cookie" cookie}) [:headers "Location"])
               params (web/decode-form (second (str/split loc #"\?" 2)))

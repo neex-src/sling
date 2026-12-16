@@ -382,6 +382,27 @@
   (let [id (or (get (web/cookies req) (:cookie-name opts)) (web/header req (:cookie-name opts)))]
     (when-let [s (am/live-session srv id)] (assoc s :tokenId id))))
 
+(defn- fill
+  "The FreeMarker a login URL template uses: ${name} and <#if name??>...</#if>."
+  [template vars]
+  (-> template
+      (str/replace #"(?s)<#if (\w+)\?\?>(.*?)</#if>" (fn [[_ k body]] (if (vars k) body "")))
+      (str/replace #"\$\{(\w+)(?:\?url)?\}" (fn [[_ k]] (str (some-> (vars k) web/url-encode))))))
+
+(defn- login-page
+  "Where a browser without a session signs in, to come back to this authorize request: the
+  tenant's own login UI (:login-url in services.edn, else the export's custom login URL), else
+  ours."
+  [{:keys [opts] :as srv} realm client req]
+  (let [t (tenant-of srv realm)
+        goto (str (issuer srv realm) "/authorize?" (web/query-string (update-vals (web/form req) first)))
+        at (str "/" (or realm "root"))]
+    (if-let [template (or (get-in t [:services :login-url]) (oauthscript/login-url t client))]
+      (fill template {"goto" goto "gotoUrl" goto "realm" at
+                      "acrValues" (web/form1 req "acr_values") "locale" (web/form1 req "ui_locales")
+                      "service" (web/form1 req "service") "module" (web/form1 req "module")})
+      (str (:public-url opts) "/am/XUI/?realm=" at "&goto=" (web/url-encode goto)))))
+
 (defn- authorize [{:keys [codes opts] :as srv} realm req]
   (let [p #(web/form1 req %)
         client (get (clients (tenant-of srv realm)) (p "client_id"))
@@ -400,8 +421,7 @@
       (nil? session)
       (if (= "none" (p "prompt"))
         (back {:error "login_required" :error_description "no session"})
-        (web/redirect (str (:public-url opts) "/am/XUI/?realm=/" (or realm "root") "&goto="
-                           (web/url-encode (str (issuer srv realm) "/authorize?" (web/query-string (update-vals (web/form req) first)))))))
+        (web/redirect (login-page srv realm client req)))
       :else
       (if-let [scope (grant-scope (:scopes client) (:default-scopes client) (p "scope"))]
         (if (= "token" (p "response_type"))

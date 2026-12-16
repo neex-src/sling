@@ -40,6 +40,14 @@
        :oidc-claims-script (pick :oidcClaimsScript :oidcClaimsPluginType)
        :claims-in-id-token (boolean (setting service :alwaysAddClaimsToToken))})))
 
+(defn login-url
+  "The custom login URL template of the client when it overrides the provider, else the
+  provider's, else nil."
+  [t client]
+  (let [override (get-in client [:config :overrideOAuth2ClientConfig])]
+    (or (when (v (:providerOverridesEnabled override)) (not-empty (v (:customLoginUrlTemplate override))))
+        (not-empty (setting (:oauth2 t) :customLoginUrlTemplate)))))
+
 (defn- client-properties [client]
   (let [custom (v (get-in client [:config :advancedOAuth2ClientConfig :customProperties]))]
     {:clientId (:id client) :allowedGrantTypes (:grant-types client) :allowedScopes (:scopes client)
