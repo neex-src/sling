@@ -21,6 +21,7 @@
             [sling.device]
             [sling.engine :as engine]
             [sling.frconfig :as frconfig]
+            [sling.idmscript :as idmscript]
             [sling.mfa]
             [sling.nodes]
             [sling.script :as script]))
@@ -256,7 +257,7 @@
   "What one IDM script needs that is not here: language, source, actions, resources, classes,
   modules."
   [what {:keys [type source file expressionTree]}]
-  (let [src (or source "")
+  (let [src (or source (idmscript/built-in file) "")
         file (when-not expressionTree file)
         actions (for [[_ res act] (re-seq #"openidm\.action\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"']([^\"']+)[\"']" src)
                       :when (not (re-find #"^(policy|recon|endpoint)\b" res))
@@ -266,13 +267,17 @@
                         :when (not= op "action")
                         :when (not (re-find #"^(managed|system|endpoint|external)/" res))
                         :when (not (and (= res "repo/link") (#{"read" "query" "create" "delete"} op)))
-                        :when (not (and (= op "read") (str/starts-with? res "config/")))]
+                        :when (not (and (= op "read") (str/starts-with? res "config/")))
+                        :when (not (and (= res "profile/managed") (#{"read" "update"} op)
+                                        (str/includes? src "termsAccepted")))]
                     (str op " " res))
         why (distinct (concat (when (and type (not= type "text/javascript")) [(str "language " type)])
                               (when (and (str/blank? src) file) [(str "source in file " file ", not in the export")])
                               (for [a actions] (str "action " a))
                               (for [r resources] (str "resource " r))
-                              (for [[_ m] (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" src)] (str "require " m))
+                              (for [[_ m] (re-seq #"\brequire\(\s*[\"']([^\"']+)[\"']" src)
+                                    :when (not (idmscript/built-in m))]
+                                (str "require " m))
                               (for [c (unmodelled src)] (str "Java " c))))]
     {:what what :runs? (empty? why) :why (vec why)}))
 

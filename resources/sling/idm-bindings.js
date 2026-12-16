@@ -40,7 +40,14 @@
     getProjectLocation: function () { return "/opt/openidm"; },
     getWorkingLocation: function () { return "/opt/openidm"; }
   };
-  var require = function (name) { throw { code: 500, message: "sling: require('" + name + "') is not modelled" }; };
+  // only the modules that ship inside Ping: resources/sling/idm
+  var require = function (name) {
+    var source = call("module", { name: String(name) });
+    if (source === null) throw { code: 500, message: "sling: require('" + name + "') is not modelled" };
+    var exports = {};
+    new Function("exports", source)(exports);
+    return exports;
+  };
   var bindings = { openidm: openidm, logger: logger, identityServer: identityServer, require: require };
   Object.keys(vars).forEach(function (k) { bindings[k] = vars[k]; });
   return {

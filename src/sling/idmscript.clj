@@ -11,6 +11,7 @@
   Returns {:value v :object o :logs [] :error nil} or {:error {:code n :message s}}."
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [sling.script :as script])
   (:import (org.graalvm.polyglot Context Engine PolyglotException Source Value)
            (org.graalvm.polyglot.proxy ProxyExecutable)))
@@ -21,6 +22,12 @@
              (.build))))
 
 (def ^:private prelude (delay (slurp (io/resource "sling/idm-bindings.js"))))
+
+(defn built-in
+  "Source of a script that ships inside Ping, so no export carries it: what a script requires
+  (\"onCreateUser\") or a hook names as its file (\"roles/onDelete-roles.js\"). nil when not modelled."
+  [nm]
+  (some-> (io/resource (str "sling/idm/" (str/replace (str nm) #"\.js$" "") ".js")) slurp))
 
 (defn- thrown
   "The {code message} an IDM script threw, from the guest object or the message."
@@ -38,7 +45,7 @@
                  (let [op (.asString ^Value (aget args 0))
                        a (json/parse-string (.asString ^Value (aget args 1)) true)]
                    (json/generate-string
-                    (try (dispatch op a)
+                    (try (if (= op "module") (built-in (:name a)) (dispatch op a))
                          (catch clojure.lang.ExceptionInfo e
                            {:__error {:code (or (:code (ex-data e)) 500) :message (ex-message e)}}))))))]
     (with-open [ctx (-> (Context/newBuilder (into-array String ["js"])) (.engine @engine) (.build))]

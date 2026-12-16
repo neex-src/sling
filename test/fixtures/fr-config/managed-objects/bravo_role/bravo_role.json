@@ -1,0 +1,14 @@
+{
+  "name": "bravo_role",
+  "onDelete": {
+    "file": "roles/onDelete-roles.js",
+    "type": "text/javascript"
+  },
+  "postCreate": {
+    "source": "require('roles/postOperation-roles').manageTemporalConstraints(resourceName);",
+    "type": "text/javascript"
+  },
+  "schema": {
+    "properties": {}
+  }
+}

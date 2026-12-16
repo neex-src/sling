@@ -250,6 +250,144 @@
     nextBytes: function (b) { for (var i = 0; i < b.length; i++) b[i] = (Math.random() * 256 | 0) - 128; }
   };
   defclass("org.forgerock.openam.shared.security.ThreadLocalSecureRandom", function () {}, { current: function () { return random; } });
+  defclass("java.security.SecureRandom", function () { return random; }, {
+    getInstance: function () { return random; }, getInstanceStrong: function () { return random; }
+  });
+  defclass("org.forgerock.util.encode.Base64url", function () {}, {
+    encode: function (b) {
+      return o.call("base64.encode", { bytes: b }).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+    },
+    decode: function (s) {
+      var t = String(s).replace(/-/g, "+").replace(/_/g, "/");
+      while (t.length % 4) t += "=";
+      return o.call("base64.decode", { text: t });
+    }
+  });
+
+  // ---- HTTP status, as forgerock-http has it ------------------------------------------------------
+  // one object per code, so a script may compare with ===
+  var statuses = {};
+  var status = function (code, reason) {
+    if (statuses[code]) return statuses[code];
+    var family = Math.floor(code / 100);
+    var is = function (n) { return function () { return family === n; }; };
+    return {
+      getCode: function () { return code; }, getReasonPhrase: function () { return reason || "Unknown"; },
+      isInformational: is(1), isSuccessful: is(2), isRedirection: is(3), isClientError: is(4), isServerError: is(5),
+      toString: function () { return "[Status: " + code + " " + (reason || "No reason given") + "]"; }
+    };
+  };
+  var STATUS = "org.forgerock.http.protocol.Status";
+  defclass(STATUS, function () { throw new Error("use Status.valueOf"); }, {
+    valueOf: function (code, reason) { return status(code, reason); }
+  });
+  ("100 CONTINUE Continue|101 SWITCHING_PROTOCOLS Switching Protocols|200 OK OK|201 CREATED Created|202 ACCEPTED Accepted|" +
+   "203 NON_AUTHORITATIVE_INFO Non-Authoritative Information|204 NO_CONTENT No Content|205 RESET_CONTENT Reset Content|" +
+   "300 MULTIPLE_CHOICES Multiple Choices|301 MOVED_PERMANENTLY Moved Permanently|302 FOUND Found|303 SEE_OTHER See Other|" +
+   "305 USE_PROXY Use Proxy|306 UNUSED Unused|307 TEMPORARY_REDIRECT Temporary Redirect|400 BAD_REQUEST Bad Request|" +
+   "401 UNAUTHORIZED Unauthorized|402 PAYMENT_REQUIRED Payment Required|403 FORBIDDEN Forbidden|404 NOT_FOUND Not Found|" +
+   "405 METHOD_NOT_ALLOWED Method Not Allowed|406 NOT_ACCEPTABLE Not Acceptable|408 REQUEST_TIMEOUT Request Timeout|" +
+   "409 CONFLICT Conflict|410 GONE Gone|411 LENGTH_REQUIRED Length Required|413 PAYLOAD_TOO_LARGE Payload Too Large|" +
+   "414 URI_TOO_LONG URI Too Long|415 UNSUPPORTED_MEDIA_TYPE Unsupported Media Type|417 EXPECTATION_FAILED Expectation Failed|" +
+   "418 TEAPOT I'm a teapot|426 UPGRADE_REQUIRED Upgrade Required|429 TOO_MANY_REQUESTS Too Many Requests|" +
+   "500 INTERNAL_SERVER_ERROR Internal Server Error|501 NOT_IMPLEMENTED Not Implemented|502 BAD_GATEWAY Bad Gateway|" +
+   "503 SERVICE_UNAVAILABLE Service Unavailable|504 GATEWAY_TIMEOUT Gateway Timeout|" +
+   "505 HTTP_VERSION_NOT_SUPPORTED HTTP Version Not Supported").split("|").forEach(function (row) {
+    var m = /^(\d+) (\S+) (.*)$/.exec(row);
+    statuses[m[1]] = classes[STATUS][m[2]] = status(Number(m[1]), m[3]);
+  });
+
+  // ---- Apache HttpClient 4, over the same outside calls as httpClient -----------------------------
+  var HC = "org.apache.http.";
+  var header = function (name, value) {
+    return { getName: function () { return name; }, getValue: function () { return value; },
+             toString: function () { return name + ": " + value; } };
+  };
+  var builder = function (names, result) {
+    var b = { build: function () { return result(); } };
+    names.forEach(function (n) { b[n] = function () { return b; }; });
+    return b;
+  };
+  ["Get", "Post", "Put", "Patch", "Delete"].forEach(function (verb) {
+    defclass(HC + "client.methods.Http" + verb, function (uri) {
+      var r = { uri: uri === undefined ? null : String(uri), method: verb.toUpperCase(), headers: {}, entity: null };
+      var named = function (name) {
+        return Object.keys(r.headers).filter(function (k) { return k.toLowerCase() === String(name).toLowerCase(); })[0];
+      };
+      var req = {
+        __http: r,
+        setURI: function (u) { r.uri = String(u); },
+        setHeader: function (k, v) { var old = named(k); if (old) delete r.headers[old]; r.headers[String(k)] = String(v); },
+        addHeader: function (k, v) { var old = named(k); if (old) r.headers[old] += ", " + v; else r.headers[String(k)] = String(v); },
+        containsHeader: function (k) { return !!named(k); },
+        setConfig: function () {}
+      };
+      // only these three carry a body, as in Java
+      if (/Post|Put|Patch/.test(verb)) req.setEntity = function (e) { r.entity = e; };
+      return req;
+    });
+  });
+  defclass(HC + "entity.StringEntity", function (text, charset) {
+    var type = "text/plain; charset=" + (charset === undefined ? "ISO-8859-1" : String(charset));
+    return {
+      __text: String(text),
+      setContentType: function (t) { type = String(t); },
+      getContentType: function () { return header("Content-Type", type); },
+      setContentEncoding: function () {}
+    };
+  });
+  var answer = function (res) {
+    var headers = Object.keys(res.headers || {}).map(function (k) { return header(k, res.headers[k]); });
+    var named = function (name) {
+      return headers.filter(function (h) { return h.getName().toLowerCase() === String(name).toLowerCase(); });
+    };
+    var line = { getStatusCode: function () { return res.status; },
+                 getReasonPhrase: function () { return status(res.status).getReasonPhrase(); },
+                 toString: function () { return "HTTP/1.1 " + res.status + " " + status(res.status).getReasonPhrase(); } };
+    var entity = res.status === 204 || res.body === null ? null : { __text: String(res.body) };
+    return {
+      getStatusLine: function () { return line; }, getEntity: function () { return entity; },
+      getFirstHeader: function (n) { return named(n)[0] || null; }, getHeaders: function (n) { return list(named(n)); },
+      getAllHeaders: function () { return list(headers); }, containsHeader: function (n) { return named(n).length > 0; },
+      close: function () {}
+    };
+  };
+  var client = function () {
+    return {
+      execute: function (request) {
+        var r = request.__http, headers = {};
+        Object.keys(r.headers).forEach(function (k) { headers[k] = r.headers[k]; });
+        // the entity's type goes out unless the request names one itself
+        if (r.entity && !request.containsHeader("Content-Type")) headers["Content-Type"] = r.entity.getContentType().getValue();
+        return answer(o.call("http.send", { uri: r.uri, options: {
+          method: r.method, headers: headers, body: r.entity ? r.entity.__text : null } }));
+      },
+      close: function () {}
+    };
+  };
+  defclass(HC + "impl.client.HttpClients", function () {}, {
+    createDefault: client, createSystem: client,
+    custom: function () { return builder(["setDefaultRequestConfig", "disableRedirectHandling"], client); }
+  });
+  defclass(HC + "client.config.RequestConfig", function () {}, {
+    custom: function () {
+      return builder(["setConnectTimeout", "setSocketTimeout", "setConnectionRequestTimeout", "setRedirectsEnabled"],
+                     function () { return {}; });
+    }
+  });
+  defclass(HC + "client.protocol.HttpClientContext", function () {}, {
+    create: function () {
+      var kept = {};
+      return { setAttribute: function (k, v) { kept[k] = v; }, getAttribute: function (k) { return has(kept, k) ? kept[k] : null; } };
+    }
+  });
+  defclass(HC + "util.EntityUtils", function () {}, {
+    toString: function (e) {
+      if (!e) throw new Error("HTTP entity may not be null");
+      return e.__text;
+    },
+    consume: function () {}
+  });
 
   // ---- signed JWTs ----------------------------------------------------------------------------
   // A key is {secret: bytes} or {jwk: {..}}; signing and checking happen on the host.
@@ -453,7 +591,7 @@
       var r = req.__req;
       var res = o.call("http.send", { uri: r.uri, options: { method: r.method, headers: r.headers, body: r.body } });
       var resp = {
-        getStatus: function () { return { getCode: function () { return res.status; } }; },
+        getStatus: function () { return status(res.status); },
         getEntity: function () {
           return { getString: function () { return res.body; }, getJson: function () { return JSON.parse(res.body); } };
         }

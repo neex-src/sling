@@ -1,5 +1,13 @@
 {
   "name": "bravo_user",
+  "onCreate": {
+    "source": "require('onCreateUser').setDefaultFields(object);",
+    "type": "text/javascript"
+  },
+  "onUpdate": {
+    "source": "require('onUpdateUser').preserveLastSync(object, oldObject, request);\nobject.description = request.method + \" \" + request.resourcePath;",
+    "type": "text/javascript"
+  },
   "schema": {
     "properties": {}
   }

@@ -8,6 +8,7 @@
             [sling.idm :as idm]
             [sling.frconfig :as frconfig]
             [sling.jwt :as jwt]
+            [sling.openidm :as openidm]
             [sling.server :as server]
             [sling.web :as web])
   (:import (java.net URI)
@@ -132,6 +133,36 @@
 (deftest an-idm-script-has-java-config-and-links
   (let [r (call "GET" "/openidm/endpoint/links" :headers {"Authorization" "Bearer local-dev"})]
     (is (= {:linked "b" :left 0 :on true :theme true :encoded "YWJj"} (:body r)))))
+
+(deftest an-idm-script-calls-out-with-the-java-http-client
+  (let [r (call "GET" "/openidm/endpoint/calls" :headers {"Authorization" "Bearer local-dev"})]
+    (is (= {:status 200 :ok true :same true :score 12 :refused 599 :encoded "Pz8-" :decoded "??>" :random 0} (:body r)))))
+
+(deftest the-scripts-that-ship-inside-ping
+  (let [bearer {"Authorization" "Bearer local-dev"}
+        made (:body (call "PUT" "/openidm/managed/bravo_user/b1" :headers (assoc bearer "If-None-Match" "*")
+                          :body {:userName "bel"}))]
+    (is (= "active" (:accountStatus made)))
+    (is (= "patch managed/bravo_user/b1"
+           (:description (:body (call "PATCH" "/openidm/managed/bravo_user/b1" :headers bearer
+                                      :body [{:operation "replace" :field "/sn" :value "B"}]))))))
+  (testing "a role someone holds stays"
+    (call "PUT" "/openidm/managed/bravo_role/r1" :headers (assoc bearer "If-None-Match" "*") :body {:name "ops"})
+    (call "PATCH" "/openidm/managed/bravo_user/b1" :headers bearer
+          :body [{:operation "add" :field "/roles/-" :value {:_ref "managed/bravo_role/r1"}}])
+    (let [r (call "DELETE" "/openidm/managed/bravo_role/r1" :headers bearer)]
+      (is (= 409 (:status r)))
+      (is (str/ends-with? (:message (:body r)) "Cannot delete a role that is currently granted")))
+    (call "PATCH" "/openidm/managed/bravo_user/b1" :headers bearer :body [{:operation "remove" :field "/roles"}])
+    (is (= 200 (:status (call "DELETE" "/openidm/managed/bravo_role/r1" :headers bearer)))))
+  (testing "terms are accepted on the profile path"
+    (let [openidm (fn [op path content]
+                    (openidm/dispatch (:openidm *srv*) {} 0 op {:resource path :content content}))
+          accepted {:acceptDate "2026-01-01T00:00:00Z" :termsVersion "2"}]
+      (openidm "update" "profile/managed/bravo_user/b1/termsAccepted" {:termsAccepted accepted})
+      (is (= accepted (:termsAccepted (openidm "read" "profile/managed/bravo_user/b1/termsAccepted" nil))))
+      (is (thrown-with-msg? Exception #"only \.\.\./termsAccepted"
+                            (openidm "read" "profile/managed/bravo_user/b1/loginCount" nil))))))
 
 (deftest a-value-that-is-not-base64-is-noted-not-thrown
   (let [missing (atom #{})]

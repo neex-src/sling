@@ -40,6 +40,7 @@
   (cond
     (and type (not= type "text/javascript")) (fail 501 (str what " is " type ", which sling does not run"))
     source source
+    (idmscript/built-in file) (idmscript/built-in file)
     :else (fail 501 (str what " points at file " (pr-str file) ", which an export does not carry"))))
 
 (declare dispatch)
@@ -56,7 +57,11 @@
   "Run the managed object's `hook` script if it has one; returns the script result or nil."
   [env ctx depth type hook vars]
   (when-let [cfg (get-in @(:tenant env) [:managed-schemas type (keyword hook)])]
-    (run-script env ctx depth cfg (str "managed/" type " " hook) (assoc vars :resourceName (str "managed/" type)))))
+    (let [id (:_id (or (:object vars) (:oldObject vars)))
+          request {:method (some-> (re-find #"Create|Update|Delete|Read" hook) str/lower-case)
+                   :resourcePath (str "managed/" type (when id (str "/" id)))}]
+      (run-script env ctx depth cfg (str "managed/" type " " hook)
+                  (merge {:resourceName (str "managed/" type) :request request} vars)))))
 
 ;; ---- managed and system objects ----------------------------------------------------------
 ;; `type` is the store key: "alpha_user" for managed/alpha_user, "system/HR/__ACCOUNT__" for a
@@ -163,25 +168,27 @@
   (when-let [o (s-read env type id)]
     (or (:object (trigger env ctx depth type "onRead" {:object o})) o)))
 
-(defn- write [env ctx depth type id old new]
+(defn- write [env ctx depth type id old new method]
   (refuse-invalid! env type new (changed old new))
-  (let [obj (or (:object (trigger env ctx depth type "onUpdate" {:object new :oldObject old :newObject new})) new)
-        _ (trigger env ctx depth type "onValidate" {:object obj :value obj})
+  (let [request {:request {:method method :resourcePath (str "managed/" type "/" id)}}
+        hook (fn [h vars] (trigger env ctx depth type h (merge request vars)))
+        obj (or (:object (hook "onUpdate" {:object new :oldObject old :newObject new})) new)
+        _ (hook "onValidate" {:object obj :value obj})
         saved (s-replace! env type id obj)]
-    (trigger env ctx depth type "postUpdate" {:object saved :oldObject old :newObject saved})
+    (hook "postUpdate" {:object saved :oldObject old :newObject saved})
     (sync-change! env ctx depth type id saved)
     saved))
 
 (defn update-obj [env ctx depth type id rev content]
   (if-let [old (s-read env type id)]
     (do (when (and rev (not= rev "*") (not= rev (:_rev old))) (fail 412 "revision does not match"))
-        (write env ctx depth type id old (assoc content :_id id)))
+        (write env ctx depth type id old (assoc content :_id id) "update"))
     (create env ctx depth type id content)))
 
 (defn patch-obj [env ctx depth type id rev ops]
   (let [old (or (s-read env type id) (fail 404 (str "managed/" type "/" id " not found")))]
     (when (and rev (not= rev "*") (not= rev (:_rev old))) (fail 412 "revision does not match"))
-    (write env ctx depth type id old (idm/apply-ops old ops))))
+    (write env ctx depth type id old (idm/apply-ops old ops) "patch")))
 
 (defn delete-obj [env ctx depth type id]
   (let [old (or (s-read env type id) (fail 404 (str "managed/" type "/" id " not found")))]
@@ -417,6 +424,20 @@
                link)
     (fail 501 (str "openidm." op " on repo/link is not modelled"))))
 
+;; ---- profile --------------------------------------------------------------------------------
+
+(defn- terms
+  "openidm.read and update on profile/managed/<type>/<id>/termsAccepted. Ping keeps it with the
+  user's metadata, so no managed object script runs."
+  [env op path content]
+  (let [[_ type id] (or (re-matches #"([^/]+)/([^/]+)/termsAccepted" (str path))
+                        (fail 501 (str op " on profile/managed/" path " is not modelled (only .../termsAccepted)")))
+        user (or (s-read env type id) (fail 404 (str "managed/" type "/" id " not found")))
+        user (if (= op "update")
+               (s-replace! env type id (assoc-in user [:_meta :termsAccepted] (:termsAccepted content)))
+               user)]
+    {:_id id :_rev (:_rev user) :termsAccepted (get-in user [:_meta :termsAccepted])}))
+
 ;; ---- the dispatcher scripts call ------------------------------------------------------------
 
 (defn- sha [alg v] (str/join (map #(format "%02x" %) (.digest (MessageDigest/getInstance alg) (.getBytes (str v) "UTF-8")))))
@@ -434,6 +455,9 @@
     (cond
       (and (= [kind type] ["repo" "link"]) (#{"read" "query" "create" "delete"} op))
       (repo-link env op oid content params)
+
+      (and (= [kind type] ["profile" "managed"]) (#{"read" "update"} op))
+      (terms env op oid content)
 
       (and (= kind "config") (= op "read"))
       (get (:idm-config @(:tenant env)) (str/replace (str resource) #"^/*config/" ""))
