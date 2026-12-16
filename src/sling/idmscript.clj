@@ -13,13 +13,8 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [sling.script :as script])
-  (:import (org.graalvm.polyglot Context Engine PolyglotException Source Value)
+  (:import (org.graalvm.polyglot Context PolyglotException Source Value)
            (org.graalvm.polyglot.proxy ProxyExecutable)))
-
-(def ^:private engine
-  (delay (-> (Engine/newBuilder (into-array String ["js"]))
-             (.option "engine.WarnInterpreterOnly" "false")
-             (.build))))
 
 (def ^:private prelude (delay (slurp (io/resource "sling/idm-bindings.js"))))
 
@@ -38,8 +33,10 @@
      :message (or (some-> (member "message") .asString) (.getMessage e))}))
 
 (defn run
-  "Run `source` with `vars` (a map turned into globals: request, context, object ...)."
-  [source vars dispatch services]
+  "Run `source`, read from `file` if it came from one, with `vars` (a map turned into globals:
+  request, context, object ...)."
+  ([source vars dispatch services] (run source vars dispatch services nil))
+  ([source vars dispatch services file]
   (let [host (reify ProxyExecutable
                (execute [_ args]
                  (let [op (.asString ^Value (aget args 0))
@@ -48,7 +45,7 @@
                     (try (if (= op "module") (built-in (:name a)) (dispatch op a))
                          (catch clojure.lang.ExceptionInfo e
                            {:__error {:code (or (:code (ex-data e)) 500) :message (ex-message e)}}))))))]
-    (with-open [ctx (-> (Context/newBuilder (into-array String ["js"])) (.engine @engine) (.build))]
+    (with-open [ctx (-> (Context/newBuilder (into-array String ["js"])) (.engine @script/engine) (.build))]
       (let [env* (volatile! nil)
             result #(json/parse-string (.asString (.execute (.getMember ^Value @env* "result") (object-array [%]))) true)]
       (try
@@ -58,14 +55,19 @@
               bindings (.getMember env "bindings")]
           (doseq [k (.getMemberKeys bindings)] (.putMember globals k (.getMember bindings k)))
           (script/install-java! ctx services)
-          (let [v (.eval ctx (Source/create "js" ^String source))]
+          (let [v (.eval ctx (script/source-of source file))]
             (assoc (result v) :error nil)))
         (catch PolyglotException e
-          {:error (thrown e) :logs (if @env* (try (vec (:logs (result nil))) (catch Exception _ [])) [])}))))))
+          {:error (thrown e) :logs (if @env* (try (vec (:logs (result nil))) (catch Exception _ [])) [])})))))))
+
+(def ^:private known (atom {}))
 
 (defn missing-methods
   "Of `calls` (\"openidm.read\"), those that are no function among the bindings an IDM script gets."
   [calls]
-  (:value (run (str (json/generate-string calls)
-                    ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")
-               {} (fn [_ _] nil) {})))
+  (when-let [unseen (seq (remove #(contains? @known %) calls))]
+    (let [gone (set (:value (run (str (json/generate-string unseen)
+                                      ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")
+                                 {} (fn [_ _] nil) {})))]
+      (swap! known into (for [c unseen] [c (contains? gone c)]))))
+  (vec (filter @known calls)))

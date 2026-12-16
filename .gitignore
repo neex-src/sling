@@ -6,3 +6,7 @@
 .lsp/
 .clj-kondo/.cache/
 target/
+local/
+users.edn
+*.local.edn
+serve.log

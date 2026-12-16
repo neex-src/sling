@@ -19,16 +19,43 @@
             [clojure.string :as str]
             [sling.idm :as idm]
             [sling.jwt :as jwt]
+            [sling.log :as log]
             [sling.outside :as outside])
   (:import (java.security MessageDigest)
            (java.util Base64)
            (org.graalvm.polyglot Context Engine Source Value)
            (org.graalvm.polyglot.proxy ProxyExecutable)))
 
-(def ^:private engine
-  (delay (-> (Engine/newBuilder (into-array String ["js"]))
-             (.option "engine.WarnInterpreterOnly" "false")
-             (.build))))
+(def debug-port
+  "Set before the first script runs: the engine then serves a debugger (Chrome DevTools protocol,
+  what IntelliJ attaches to) on this port of 127.0.0.1, at a random path."
+  (atom nil))
+
+(def engine
+  "The one engine every script runs on, so one debugger sees them all."
+  (delay (let [b (-> (Engine/newBuilder (into-array String ["js"]))
+                     (.option "engine.WarnInterpreterOnly" "false"))]
+           (when-let [port @debug-port]
+             (-> b
+                 (.option "inspect" (str "127.0.0.1:" port))
+                 (.option "inspect.Suspend" "false")
+                 (.option "inspect.WaitAttached" "false")))
+           (.build b))))
+
+(defn url
+  "A script file as the debugger names it, which is how an IDE finds it."
+  [file]
+  (str (.toUri (.normalize (.toAbsolutePath (.toPath (io/file file)))))))
+
+(defn source-of
+  "`text` as the engine takes it: named after `file` when it came from one, so breakpoints set in
+  that file hit."
+  [^String text file]
+  (if file
+    (-> (Source/newBuilder "js" (.toFile (.normalize (.toAbsolutePath (.toPath (io/file file))))))
+        (.content text)
+        (.build))
+    (Source/create "js" text)))
 
 (def ^:private prelude (delay (slurp (io/resource "sling/bindings.js"))))
 (def ^:private legacy-prelude (delay (slurp (io/resource "sling/legacy.js"))))
@@ -145,7 +172,9 @@
     "idRepo.getAttribute" (when-let [u (get-in services [:users (:user args)])]
                             (vec (get-in u [:attrs (:attr args)])))
     "idRepo.exists" (contains? (:users services) (:user args))
-    "env.get" (or (get-in services [:esv (:key args)]) (get-in services [:secrets (:key args)]))
+    "env.get" (let [v (or (get-in services [:esv (:key args)]) (get-in services [:secrets (:key args)]))]
+                (when (nil? v) (log/event services "missing" {:name (:key args)} (:key args) "was read and has no value"))
+                v)
     "http.send" (http-send services args)
     "script.library" (get-in services [:libraries (:name args)])
     "crypto.digest" (vec (.digest (MessageDigest/getInstance (:alg args)) (signed-bytes (:bytes args))))
@@ -196,9 +225,10 @@
   :shared/:transient hold only what the script wrote. With {:legacy true} the script runs with the
   legacy (1.0) bindings of legacy.js layered on top; :name is the script's `scriptName`. :prelude is
   JS run before the script (globals of its context), :return an expression whose value comes back
-  as :value (`__completion` there is what the script's last expression gave)."
+  as :value (`__completion` there is what the script's last expression gave). :file is where the
+  script came from."
   ([source input services] (run-script source input services {}))
-  ([source input services {:keys [legacy prelude-js return] script-name :name}]
+  ([source input services {:keys [legacy prelude-js return file] script-name :name}]
    (let [host (host-of services)
          in (json/generate-string
              {:scriptName (or script-name "") :realm (or (:realm services) "alpha")
@@ -224,7 +254,7 @@
                          l)
                        env)]
            (when prelude-js (.eval ctx (Source/create "js" ^String prelude-js)))
-           (let [completion (.eval ctx (Source/create "js" ^String source))
+           (let [completion (.eval ctx (source-of source file))
                  _ (vreset! env* env)
                  value (when return
                          (.putMember globals "__completion" completion)
@@ -247,9 +277,16 @@
   (delay (set (json/parse-string
                (:outcome (run-script "outcome = JSON.stringify(__javaClasses);" {} {} {:legacy true}))))))
 
+(def ^:private known
+  "[call legacy?] -> whether it is missing. The bindings do not change while the process runs."
+  (atom {}))
+
 (defn missing-methods
   "Of `calls` (\"nodeState.remove\"), those that are no function among the bindings a script gets."
   [calls legacy?]
-  (:value (run-script "" {} {} {:legacy legacy?
-                                :return (str (json/generate-string calls)
-                                             ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")})))
+  (when-let [unseen (seq (remove #(contains? @known [% legacy?]) calls))]
+    (let [gone (set (:value (run-script "" {} {} {:legacy legacy?
+                                                  :return (str (json/generate-string unseen)
+                                                               ".filter(function (p) { try { return typeof eval(p) !== 'function'; } catch (e) { return true; } })")})))]
+      (swap! known into (for [c unseen] [[c legacy?] (contains? gone c)]))))
+  (vec (filter #(@known [% legacy?]) calls)))

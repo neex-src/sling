@@ -94,14 +94,14 @@
     {:outcome (if (and known (some? pw) (= pw (:password known))) "true" "false")}))
 
 (defn libraries
-  "The realm's library scripts by name, for `require`."
+  "The realm's library scripts by name, for `require`; one read from a file says so to the debugger."
   [tenant]
-  (into {} (for [{:keys [meta source]} (vals (:scripts tenant)) :when (= "LIBRARY" (:context meta))]
-             [(:name meta) source])))
+  (into {} (for [{:keys [meta source file]} (vals (:scripts tenant)) :when (= "LIBRARY" (:context meta))]
+             [(:name meta) (cond-> source file (str "\n//# sourceURL=" (script/url file)))])))
 
 (defn run-node-script
   "Run a tenant script on the journey's state, as a node does, and log what it said."
-  [tenant session all-inputs {:keys [source meta]} opts]
+  [tenant session all-inputs {:keys [source meta file]} opts]
   (let [r (if (= "GROOVY" (:language meta))
             {:error (str "script " (pr-str (:name meta)) " is Groovy, which sling does not run")}
             (script/run-script source
@@ -109,7 +109,7 @@
                                 :request (:request session) :existing-session (:existing session)
                                 :callbacks (or all-inputs [])}
                                (assoc (:services tenant) :libraries (libraries tenant))
-                               (merge {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta)} opts)))]
+                               (merge {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta) :file file} opts)))]
     (doseq [{:keys [level message]} (:logs r)]
       (log/line (:services tenant) "script" (:name meta) level message))
     r))
@@ -139,8 +139,9 @@
 (defn- step!
   "Add one node's result to the trace, and say it."
   [s t entry]
-  (log/line (:services t) "journey" (get-in t [:services :realm]) (:journey entry) (pr-str (:node entry))
-            "->" (or (:outcome entry) (str "ERROR " (:error entry))))
+  (log/event (:services t) "journey" (dissoc entry :logs)
+             (get-in t [:services :realm]) (:journey entry) (pr-str (:node entry))
+             "->" (or (:outcome entry) (str "ERROR " (:error entry))))
   (update s :trace (fnil conj []) entry))
 
 (defn- goto-outcome
@@ -224,7 +225,8 @@
   "Say how a journey ended; a result that still waits for the client passes through."
   [t journey {:keys [status reason] :as res}]
   (when (#{:success :failure} status)
-    (log/line (:services t) "journey" (get-in t [:services :realm]) journey (name status) reason))
+    (log/event (:services t) "journey" {:journey journey :status status :reason reason}
+               (get-in t [:services :realm]) journey (name status) reason))
   res)
 
 (defn start

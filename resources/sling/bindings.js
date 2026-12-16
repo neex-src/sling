@@ -265,7 +265,8 @@
       var source = call("script.library", { name: name });
       if (source === null) throw new Error("sling: no library script named " + name);
       var module = modules[name] = { exports: {} };
-      new Function("exports", "module", "require", source)(module.exports, module, require);
+      // not new Function: it puts two lines above the source, and breakpoints go by line
+      (0, eval)("(function (exports, module, require) { " + source + "\n})")(module.exports, module, require);
     }
     return modules[name].exports;
   };

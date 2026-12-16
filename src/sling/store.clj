@@ -35,7 +35,7 @@
 (defn- base-name [f] (str/replace (.getName f) #"\.[^.]+$" ""))
 
 (defn load-tenant
-  "Read <dir> into {:dir :realm :services :trees {name tree} :nodes {id cfg} :scripts {id {:meta :source}}}."
+  "Read <dir> into {:dir :realm :services :trees {name tree} :nodes {id cfg} :scripts {id {:meta :source :file}}}."
   [dir realm]
   (let [r (io/file dir realm)
         sub #(io/file r %)
@@ -46,7 +46,8 @@
      :scripts (into {} (for [f (files (sub "scripts") ".json")
                              :let [m (read-json f)
                                    js (io/file (sub "scripts") (str (base-name f) ".js"))]]
-                         [(:_id m) {:meta m :source (if (.exists js) (slurp js) "")}]))}))
+                         [(:_id m) (cond-> {:meta m :source ""}
+                                     (.exists js) (assoc :source (slurp js) :file (str js)))]))}))
 
 ;; ---- several realms ------------------------------------------------------------------------
 

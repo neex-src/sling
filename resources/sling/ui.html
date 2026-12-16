@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fake tenant</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --bad: #d33; --ok: #2a2; --dim: #888; }
+  body { margin: 0; font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+  header { position: sticky; top: 0; background: Canvas; border-bottom: 1px solid var(--line); padding: 6px 10px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  main { padding: 10px; }
+  button, input, select, textarea { font: inherit; }
+  button.on { font-weight: bold; text-decoration: underline; }
+  input[type=search] { min-width: 22em; }
+  .run { border: 1px solid var(--line); border-radius: 4px; margin-bottom: 8px; }
+  .run > h3 { margin: 0; font-size: 13px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  .run.bad > h3 { border-left: 4px solid var(--bad); }
+  .line { padding: 0 8px; white-space: pre-wrap; word-break: break-word; }
+  .line.bad { color: var(--bad); }
+  .line .kind { display: inline-block; width: 8ch; color: var(--dim); }
+  .line .at { color: var(--dim); margin-right: 1ch; }
+  .open { cursor: pointer; }
+  pre { margin: 2px 0 6px 8ch; padding: 6px; border: 1px solid var(--line); white-space: pre-wrap; word-break: break-word; max-height: 24em; overflow: auto; }
+  table { border-collapse: collapse; margin-bottom: 14px; }
+  td, th { border: 1px solid var(--line); padding: 2px 8px; text-align: left; vertical-align: top; white-space: pre-wrap; word-break: break-all; }
+  td.edit { cursor: text; min-width: 20em; }
+  tr.changed td { background: #fc02; }
+  .dim { color: var(--dim); }
+  .bad { color: var(--bad); }
+  .ok { color: var(--ok); }
+  #msg { margin-left: auto; color: var(--bad); }
+  textarea { width: 40em; height: 8em; }
+</style>
+<header id="tabs"></header>
+<main id="main"></main>
+<script>
+"use strict";
+// everything that comes from the tenant or from outside goes in as text, never as HTML
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) e[k] = v; else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  e.append(...kids.flat().filter(x => x != null && x !== false));
+  return e;
+}
+const $ = id => document.getElementById(id);
+const main = $("main");
+// replaceChildren would print a missing part as "null"
+const put = (el, ...kids) => el.replaceChildren(...kids.filter(x => x != null && x !== false));
+const show = v => typeof v === "string" ? v : JSON.stringify(v, null, 2);
+const say = text => { $("msg").textContent = text || ""; };
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} :
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || res.status);
+  return data;
+}
+
+let state = null;
+async function change(section, key, value) {
+  try { state = await api("/sling/api/change", { section, key, value }); say(""); render(); }
+  catch (e) { say(e.message); }
+}
+
+// double click a cell, type, Enter saves, Escape leaves it
+function editable(value, save) {
+  const td = h("td", { class: "edit", title: "double click to change" }, show(value ?? ""));
+  td.ondblclick = () => {
+    if (td.querySelector("textarea")) return;
+    const box = h("textarea", { rows: 1 });
+    sandbox.value = show(value ?? "");
+    sandbox.style.height = Math.min(12, box.value.split("\n").length + 1) + "em";
+    sandbox.onkeydown = ev => {
+      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); save(box.value); }
+      if (ev.key === "Escape") render();
+    };
+    td.replaceChildren(box);
+    sandbox.focus();
+  };
+  return td;
+}
+
+/* ---- runs ------------------------------------------------------------------------------- */
+const seen = new Map();    // method url -> how it was last answered
+let events = [], after = 0, filter = "", onlyBad = false, list = null, groups = new Map();
+
+const isBad = e =>
+  e.kind === "error" || e.kind === "missing" ||
+  (e.kind === "out" && /no-fake|refused/.test(e.data?.how)) ||
+  (e.kind === "script" && / error /.test(e.text)) ||
+  (e.kind === "journey" && /ERROR| failure/.test(e.text)) ||
+  (e.kind === "request" && e.data?.status >= 500);
+
+const matches = e => (!onlyBad || isBad(e)) &&
+  (!filter || (e.text + " " + (e.data ? JSON.stringify(e.data) : "")).toLowerCase().includes(filter));
+
+function outDetails(e) {
+  const { url, sent, got } = e.data;
+  const btn = (label, to) => h("button", { onclick: () => change("routes", url, to()) }, label);
+  return h("div", {},
+    h("pre", {}, "SENT " + show(sent) + "\n\nGOT " + show(got)),
+    h("div", { style: "margin-left:8ch;margin-bottom:6px" },
+      "from now on this URL: ",
+      btn("keep this answer", () => ({ status: got.status, body: got.body })),
+      btn("call the real one", () => "real"),
+      btn("refuse", () => "refuse")));
+}
+
+function lineOf(e) {
+  const row = h("div", { class: "line" + (isBad(e) ? " bad" : "") },
+    h("span", { class: "at" }, e.at), h("span", { class: "kind" }, e.kind), e.text);
+  if (e.kind === "missing") {
+    row.title = "double click to give it a value";
+    row.classList.add("open");
+    row.ondblclick = () => { const v = prompt("value of " + e.data.name); if (v !== null) change("esv", e.data.name, v); };
+  } else if (e.data) {
+    row.classList.add("open");
+    let more = null;
+    row.onclick = () => {
+      if (more) { more.remove(); more = null; return; }
+      more = e.kind === "out" ? outDetails(e) : h("pre", {}, show(e.data));
+      row.after(more);
+    };
+  }
+  return row;
+}
+
+function titleOf(req, e, journey) {
+  if (!e) return req == null ? "server" : "request " + req;
+  const q = e.data.query || {};
+  const what = e.data.path.endsWith("/authenticate")
+    ? "journey " + (journey || q.authIndexValue?.[0] || "(start)")
+    : e.data.method + " " + e.data.path;
+  return e.at + "  " + what + "  " + e.data.status;
+}
+
+function addEvent(e) {
+  if (e.kind === "out") seen.set(e.data.method + " " + e.data.url, e.data.how);
+  if (!list) return;
+  const key = e.request ?? "server";
+  let g = groups.get(key);
+  if (!g) {
+    const title = h("h3", {}, titleOf(e.request, null));
+    const body = h("div", {});
+    g = { el: h("div", { class: "run" }, title, body), title, body };
+    groups.set(key, g);
+    list.prepend(g.el);
+    if (groups.size > 300) { const [old, o] = groups.entries().next().value; o.el.remove(); groups.delete(old); }
+  }
+  // the journey's own lines name it, the request's path only the first time
+  if (e.kind === "journey" && e.data) g.journey = e.data.journey;
+  if (e.kind === "request") g.request = e;
+  if (g.request) g.title.textContent = titleOf(e.request, g.request, g.journey);
+  if (isBad(e)) g.el.classList.add("bad");
+  g.body.append(lineOf(e));
+}
+
+function runs() {
+  list = h("div", {});
+  groups = new Map();
+  const redraw = () => { list.replaceChildren(); groups = new Map(); events.filter(matches).forEach(addEvent); };
+  put(main, 
+    h("p", {},
+      h("input", { type: "search", placeholder: "filter lines, bodies included", value: filter,
+                   oninput: ev => { filter = ev.target.value.toLowerCase(); redraw(); } }), " ",
+      h("label", {}, h("input", { type: "checkbox", checked: onlyBad ? "" : null,
+                                  onchange: ev => { onlyBad = ev.target.checked; redraw(); } }), "problems only"), " ",
+      h("button", { onclick: () => { events = []; redraw(); } }, "clear")),
+    list);
+  redraw();
+}
+
+async function poll() {
+  try {
+    const r = await api("/sling/api/events?after=" + after);
+    if (r.n < after) { after = 0; events = []; }   // the server was restarted
+    else {
+      after = r.n;
+      for (const e of r.events) { events.push(e); if (matches(e)) addEvent(e); else if (e.kind === "out") seen.set(e.data.method + " " + e.data.url, e.data.how); }
+      if (events.length > 5000) events = events.slice(-4000);
+    }
+    say("");
+  } catch (e) { say("server not answering"); }
+  setTimeout(poll, 800);
+}
+
+/* ---- values ----------------------------------------------------------------------------- */
+let valueFilter = "";
+function values() {
+  const table = h("table", {});
+  const fill = () => table.replaceChildren(
+    h("tr", {}, h("th", {}, "ESV"), h("th", {}, "value (double click)"), h("th", {})),
+    ...state.esv.filter(v => (v.name + " " + show(v.value)).toLowerCase().includes(valueFilter)).map(v =>
+      h("tr", { class: v.changed ? "changed" : null }, h("td", {}, v.name), editable(v.value, x => change("esv", v.name, x)),
+        h("td", {}, v.changed && h("button", { onclick: () => change("esv", v.name, null) }, "undo")))));
+  fill();
+  const missing = (state.missing || []).map(name => {
+    const bare = name.replace(/ \(.*\)$/, ""), section = bare.startsWith("esv") ? "esv" : "env";
+    const key = section === "esv" ? bare.replaceAll("-", ".") : bare;
+    return h("tr", {}, h("td", {}, name), editable("", x => change(section, key, x)));
+  });
+  const name = h("input", { placeholder: "new name" }), val = h("input", { placeholder: "value" });
+  const kind = h("select", {}, h("option", { value: "esv" }, "ESV"), h("option", { value: "env" }, "${NAME}"));
+  put(main, 
+    h("p", {}, h("input", { type: "search", placeholder: "filter", value: valueFilter,
+                            oninput: ev => { valueFilter = ev.target.value.toLowerCase(); fill(); } }), " ",
+      h("button", { onclick: () => change(null, null, null) }, "reload from disk"), " ",
+      h("span", { class: "dim" }, "changes are kept in " + state.overrides)),
+    h("p", {}, kind, " ", name, " ", val, " ",
+      h("button", { onclick: () => name.value && change(kind.value, name.value, val.value) }, "set")),
+    missing.length ? h("table", {}, h("tr", {}, h("th", {}, "without a value"), h("th", {}, "double click")), ...missing) : null,
+    Object.keys(state.env).length ? h("table", {}, h("tr", {}, h("th", {}, "${NAME} set here"), h("th", {}, "value"), h("th", {})),
+      ...Object.entries(state.env).map(([k, v]) => h("tr", {}, h("td", {}, k), editable(v, x => change("env", k, x)),
+        h("td", {}, h("button", { onclick: () => change("env", k, null) }, "undo"))))) : null,
+    table);
+}
+
+/* ---- outside calls ---------------------------------------------------------------------- */
+function calls() {
+  const prefix = h("input", { placeholder: "https://service.example/path", size: 60 });
+  const how = h("select", {}, ...["real", "refuse", "send to", "fake answer"].map(o => h("option", {}, o)));
+  const address = h("input", { placeholder: "http://localhost:4000", size: 30 });
+  const status = h("input", { placeholder: "200", size: 4 });
+  const body = h("textarea", { placeholder: '{"the":"answer"}' });
+  const extra = h("div", {});
+  how.onchange = () => extra.replaceChildren(...how.value === "send to" ? [address] : how.value === "fake answer" ? ["status ", status, h("br"), body] : []);
+  const save = () => {
+    if (!prefix.value) return say("give the start of a URL");
+    change("routes", prefix.value,
+      how.value === "send to" ? address.value :
+      how.value === "fake answer" ? { status: Number(status.value || 200), body: body.value } : how.value);
+  };
+  put(main, 
+    h("p", { class: "dim" }, "A call a script makes goes by the longest matching start of its URL. Without one: a fake from the services file, else the passthrough list, else refused."),
+    h("table", {}, h("tr", {}, h("th", {}, "URL starts with"), h("th", {}, "goes"), h("th", {})),
+      ...state.routes.map(r => h("tr", { class: r.changed ? "changed" : null }, h("td", {}, r.prefix), h("td", {}, show(r.to)),
+        h("td", {}, r.changed && h("button", { onclick: () => change("routes", r.prefix, null) }, "remove"))))),
+    h("p", {}, prefix, " ", how, " ", h("button", { onclick: save }, "save")), extra,
+    state.passthrough?.length ? h("p", {}, "passthrough (real): " + state.passthrough.join("  ")) : null,
+    h("h3", {}, "called so far (click to fill the line above)"),
+    h("table", {}, ...[...seen].map(([call, last]) => h("tr", { class: "open", onclick: () => { prefix.value = call.slice(call.indexOf(" ") + 1); window.scrollTo(0, 0); } },
+      h("td", { class: /no-fake|refused/.test(last) ? "bad" : null }, last), h("td", {}, call)))));
+}
+
+/* ---- mail, check, debugger -------------------------------------------------------------- */
+async function mail() {
+  const r = await api("/sling/outbox?order=newest");
+  const links = s => String(s ?? "").split(/(https?:\/\/[^\s"'<>]+)/).map((p, i) =>
+    i % 2 ? h("a", { href: p.replaceAll("&amp;", "&"), target: "_blank", rel: "noopener noreferrer" }, p) : p);
+  put(main, h("p", {}, h("button", { onclick: render }, "refresh"), " mail and SMS the journeys sent"),
+    ...r.result.map(m => h("div", { class: "run" }, h("h3", {}, [m.at, m.kind, m.to, m.subject].filter(x => x).join("  ")),
+      h("div", { class: "line" }, links(m.body)))));
+}
+
+async function check() {
+  put(main, h("p", {}, "checking..."));
+  const r = await api("/sling/api/check");
+  const rows = l => [...l].sort((a, b) => a.runs - b.runs).map(x =>
+    h("tr", {}, h("td", { class: x.runs ? "ok" : "bad" }, x.runs ? "RUNS" : "FAIL"), h("td", {}, x.text)));
+  if (tab !== "Check") return;
+  put(main, 
+    h("h3", {}, "journeys: " + r.journeys.filter(x => x.runs).length + " of " + r.journeys.length + " run"), h("table", {}, ...rows(r.journeys)),
+    h("h3", {}, "IDM scripts: " + r.idm.filter(x => x.runs).length + " of " + r.idm.length + " run"), h("table", {}, ...rows(r.idm)));
+}
+
+function debuggerHelp() {
+  const port = state.debugger;
+  put(main, port ? h("div", {},
+    h("p", {}, "Breakpoints in the scripts of the config folder, from IntelliJ IDEA Ultimate:"),
+    h("ol", {},
+      h("li", {}, "Run > Edit Configurations > + > Attach to Node.js/Chrome"),
+      h("li", {}, "Host 127.0.0.1, port " + port + ", then Debug (the bug icon)"),
+      h("li", {}, "Open the script's .js file from the config folder, click in the margin, run the journey in the browser")),
+    h("p", { class: "dim" }, "Without IntelliJ: the devtools:// address printed where bb serve runs, pasted into Chrome."))
+    : h("p", {}, "This server runs without a debugger (port busy, or --debug 0)."));
+}
+
+/* ---- tabs ------------------------------------------------------------------------------- */
+const tabs = { Runs: runs, Values: values, Calls: calls, Mail: mail, Check: check, Debugger: debuggerHelp };
+let tab = "Runs";
+function render() {
+  list = null;
+  for (const b of $("tabs").querySelectorAll("button")) b.className = b.textContent === tab ? "on" : "";
+  Promise.resolve(tabs[tab]()).catch(e => say(e.message));
+}
+$("tabs").append(...Object.keys(tabs).map(name => h("button", { onclick: async () => {
+  tab = name;
+  if (tab !== "Runs") state = await api("/sling/api/state");
+  render();
+} }, name)), h("a", { href: "/am/XUI/", target: "_blank" }, "sign-in page"), h("span", { id: "msg" }));
+
+api("/sling/api/state").then(s => { state = s; render(); poll(); });
+</script>
+</html>

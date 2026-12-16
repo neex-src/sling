@@ -66,13 +66,13 @@
   "Run script `id` of tenant `t` for the request in `ctx`, returning the value of `return`, or
   {:failed {...}}."
   [t id {:keys [token user username session session-id client request claims]} return]
-  (if-let [{:keys [source meta]} (get (:scripts t) id)]
+  (if-let [{:keys [source meta file]} (get (:scripts t) id)]
     (let [data {:token token :user user :username username :session session :sessionId session-id
                 :client (client-properties client) :claims (or claims {})
                 :request (or request {:requestUri "" :requestParams {}})}
           r (script/run-script source {}
                                (assoc (:services t) :libraries (engine/libraries t))
-                               {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta)
+                               {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta) :file file
                                 :prelude-js (str @prelude "(" (json/generate-string data) ");")
                                 :return return})]
       (doseq [{:keys [level message]} (:logs r)]

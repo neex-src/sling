@@ -240,7 +240,7 @@
             :scripts (vec scripts)
             :runnable? (and (empty? missing) (every? :runs? scripts) (every? (:trees t) inner))}))))
 
-(defn- journey-line
+(defn journey-line
   "One journey, its verdict first so `grep ^FAIL` picks the failures."
   [{:keys [journey runnable? missing-nodes missing-inner scripts]}]
   (str (if runnable? "RUNS  " "FAIL  ") journey

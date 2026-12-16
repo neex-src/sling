@@ -2,8 +2,9 @@
   "Everything the tenant does to the world outside it: HTTP calls (journey httpClient, IDM
   external/rest) and mail (OTP senders, Email Suspend, IDM external/email).
 
-  HTTP answers, in order: the first matching fake in services :http; a real call to this tenant
-  itself when the URL is under its public URL (services :self); else a real call when the URL
+  HTTP answers, in order: what services :routes says for the longest matching URL prefix (:real,
+  :refuse, another address to send it to, or a fake answer); the first matching fake in services
+  :http; a real call to this tenant itself when the URL is under its public URL (services :self); else a real call when the URL
   starts with one of services :passthrough (e.g. \"http://localhost:\"), so a journey or an
   endpoint can call the service you are running locally; anything else answers 599, loudly.
 
@@ -44,23 +45,43 @@
   (when (and public (str/starts-with? uri public) (#{nil \/ \?} (get uri (count public))))
     (str local (subs uri (count public)))))
 
+(defn- route
+  "What the page says about `uri`: the longest matching prefix of :routes."
+  [routes uri]
+  (some->> (keys routes)
+           (filter #(str/starts-with? uri %))
+           (sort-by count >)
+           first
+           (#(vector % (get routes %)))))
+
+(defn- answer [{:keys [status body headers]}]
+  {:status (or status 200) :headers (or headers {}) :body (if (string? body) body (json/generate-string body))})
+
+(defn- refused [method uri]
+  {:status 599 :statusText "sling: no fake registered" :headers {} :body (str "no fake for " method " " uri)})
+
 (defn http
   "One outgoing call {:uri :method :headers {} :body string-or-nil} -> {:status :headers :body string}."
-  [{:keys [http passthrough self] :as services} {:keys [uri method] :as req}]
+  [{:keys [http routes passthrough self] :as services} {:keys [uri method] :as req}]
   (let [method (str/upper-case (or method "GET"))
         hit (first (filter #(and (match? (:match %) uri)
                                  (or (nil? (:method %)) (= method (str/upper-case (:method %)))))
                            http))
+        [prefix to] (route routes uri)
         own (self-url self uri)
+        real (fn [u] (real-call (assoc req :method method :uri u)))
         [how response] (cond
-                         hit (let [{:keys [status body headers]} (:response hit)]
-                               ["fake" {:status (or status 200) :headers (or headers {})
-                                        :body (if (string? body) body (json/generate-string body))}])
-                         own ["self" (real-call (assoc req :method method :uri own))]
-                         (some #(str/starts-with? uri %) passthrough) ["real" (real-call (assoc req :method method))]
-                         :else ["no-fake" {:status 599 :statusText "sling: no fake registered" :headers {}
-                                           :body (str "no fake for " method " " uri)}])]
-    (log/line services "out" method (shown-url uri) "->" (:status response) how)
+                         (= :refuse to) ["refused" (refused method uri)]
+                         (= :real to) ["real" (real uri)]
+                         (string? to) [(str "sent to " to) (real (str to (subs uri (count prefix))))]
+                         to ["fake" (answer to)]
+                         hit ["fake" (answer (:response hit))]
+                         own ["self" (real own)]
+                         (some #(str/starts-with? uri %) passthrough) ["real" (real uri)]
+                         :else ["no-fake" (refused method uri)])]
+    (log/event services "out" {:how how :method method :url uri :sent {:headers (:headers req) :body (:body req)}
+                               :got (select-keys response [:status :headers :body])}
+               method (shown-url uri) "->" (:status response) how)
     response))
 
 (defn send-mail!

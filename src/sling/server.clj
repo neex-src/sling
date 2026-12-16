@@ -12,6 +12,7 @@
     am        /am/json/serverinfo/*, .../sessions, /am/XUI/     see sling.am
     dev       /sling/outbox[?to=&order=newest] (mail, SMS, OTPs, resume links), /sling/sync (what sync did)
     esv       /environment/variables, /environment/secrets      see sling.am
+    debug     /sling/ui, /sling/api/*                         see sling.ui
 
   Each group is a module; start with only the ones a consumer needs ({:modules #{:oauth}}) and a
   call into a module that is off answers 404 and names it, so a hidden dependency shows at once.
@@ -23,6 +24,12 @@
   Every realm found is loaded unless :realm names some; a URL without a realm gets alpha.
   Management calls need a token with fr:am:* (or fr:idm:* for /openidm), an SSO session, or the
   dev token. Send `X-Sling-Debug: true` on /authenticate to get the reason and the node trace.
+
+  A change on the page, or `reread!`, loads the tenant from its sources again: the source folder, the
+  services file and local/overrides.edn (sling.overrides). Sessions and users stay.
+
+  `bb serve` also serves a debugger for the scripts (sling.script/debug-port, 9229) and an
+  nREPL into itself (sling.dev).
 
   Usage: clojure -M:icf -m sling.server [port] [tenant-dir] | --frodo <export> ...   (bb serve)"
   (:require [cheshire.core :as json]
@@ -41,10 +48,15 @@
             [sling.mfa]
             [sling.oauth :as oauth]
             [sling.openidm :as openidm]
+            [sling.overrides :as overrides]
+            [sling.script :as script]
             [sling.store :as store]
-            [sling.web :as web])
+            [sling.ui :as ui]
+            [sling.web :as web]
+            [nrepl.server :as nrepl])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
-           (java.net InetSocketAddress)
+           (java.io File)
+           (java.net InetSocketAddress ServerSocket)
            (java.util Base64 UUID)
            (java.util.concurrent ExecutorService Executors)))
 
@@ -334,8 +346,10 @@
   "One request map in, one response map out. Exposed so tests can skip the socket."
   [{:keys [realm opts tenant] :as srv} req]
   (let [hit (some (fn [[re module kind]] (when-let [m (re-matches re (:path req))] [module kind m])) routes)]
-    (if-not hit
-      (web/error 404 (str "no route " (:path req)))
+    (cond
+      (ui/path? (:path req)) (ui/handle srv req)
+      (not hit) (web/error 404 (str "no route " (:path req)))
+      :else
       (let [[module kind m] hit
             asked (when (realm-kinds kind) (second m))
             r (if (and asked (not= asked "root")) asked realm)]
@@ -444,7 +458,8 @@
      :path (.getPath uri)
      :query (web/decode-form (.getRawQuery uri))
      :headers (into {} (for [[k vs] (.getRequestHeaders ex)] [(str/lower-case k) (vec vs)]))
-     :body (slurp (.getRequestBody ex))}))
+     :body (slurp (.getRequestBody ex))
+     :local? (.isLoopbackAddress (.getAddress (.getRemoteAddress ex)))}))
 
 (defn- send! [^HttpExchange ex {:keys [status headers body]}]
   (let [bytes (.getBytes ^String (if (string? body) body (json/generate-string body)) "UTF-8")
@@ -453,18 +468,26 @@
     (.sendResponseHeaders ex status (if (zero? (count bytes)) -1 (count bytes)))
     (with-open [o (.getResponseBody ex)] (.write o bytes))))
 
+(defn- seed-users!
+  "Every :users entry as a user of its :realm (else the default one; attributes flattened, :managed
+  merged in). One already there keeps what else it got since, and takes what the file says."
+  [store services default-realm]
+  (doseq [[name {:keys [password attrs realm]}] (:users services)
+          :let [realm (or realm default-realm)
+                type (str realm "_user")
+                id (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8")))]]
+    (idm/create! store type
+                 (merge {:accountStatus "active"}
+                        (idm/read-obj store type id)
+                        {:_id id :userName name :password password}
+                        (update-vals (update-keys attrs keyword) #(if (and (sequential? %) (= 1 (count %))) (first %) %))
+                        (get-in services [:managed name])))))
+
 (defn- seed-identities
-  "The IDM store at start: :idm from services.edn as given, plus every :users entry as a user of
-  its :realm (else the default one; attributes flattened, :managed merged in)."
+  "The IDM store at start: the users, and :idm from services.edn as given."
   [services default-realm]
   (let [store (atom {})]
-    (doseq [[name {:keys [password attrs realm]}] (:users services)
-            :let [realm (or realm default-realm)]]
-      (idm/create! store (str realm "_user")
-                   (merge {:_id (str (UUID/nameUUIDFromBytes (.getBytes (str realm "/" name) "UTF-8")))
-                           :userName name :password password :accountStatus "active"}
-                          (update-vals (update-keys attrs keyword) #(if (and (sequential? %) (= 1 (count %))) (first %) %))
-                          (get-in services [:managed name]))))
+    (seed-users! store services default-realm)
     (doseq [[type objs] (:idm services), o objs] (idm/create! store type o))
     store))
 
@@ -501,6 +524,60 @@
   (when-let [s (seq (:skipped load-notes))] (log/line services "load" "not read:" (str/join ", " s)))
   (when-let [s (seq (:missing load-notes))] (log/line services "load" "no value for:" (str/join ", " s))))
 
+(defn- load-config
+  "The tenant as its sources say it is now: the source folder, with the services file and the
+  overrides on top."
+  [{:keys [services overrides realm] :as source}]
+  (let [local (overrides/apply-to (if services (edn/read-string (slurp services)) {})
+                                  (overrides/read-file overrides))]
+    (update (load-realms source realm local) :services add-local local)))
+
+(defn reread!
+  "Load the tenant from its sources again. Sessions, tokens and users signed up since stay."
+  [{:keys [tenant idm source runtime openidm]}]
+  (locking tenant
+    (let [t (update (load-config source) :services merge runtime)]
+      (seed-users! idm (:services t) (:realm runtime))
+      (reset! (:connectors openidm) {})
+      (reset! tenant t)
+      (log-load t)
+      nil)))
+
+(defn change!
+  "Set entry `k` of overrides `section` to `v` (nil takes it out) and reread; without a section,
+  only reread."
+  [srv section k v]
+  (when section
+    (if-let [path (get-in srv [:source :overrides])]
+      (overrides/change! path section k v)
+      (throw (ex-info "this server was started without an overrides file" {}))))
+  (reread! srv))
+
+(defn- fingerprint
+  "Changes when a source file does."
+  [{:keys [dir frodo fr-config services overrides]}]
+  (hash (vec (for [root [(or fr-config frodo dir) services overrides]
+                   :when root
+                   ^File f (file-seq (io/file root))
+                   :when (and (.isFile f) (not (str/includes? (str f) "/.git/")))]
+               [(str f) (.lastModified f) (.length f)]))))
+
+(defn watch!
+  "Reread when a source file changes, so a script saved in the IDE is the one that runs next."
+  [{:keys [source tenant] :as srv}]
+  (doto (Thread. (fn []
+                   (loop [seen (fingerprint source)]
+                     (Thread/sleep 1000)
+                     (let [now (fingerprint source)]
+                       (when (not= now seen)
+                         (try (reread! srv)
+                              (catch Throwable e
+                                ;; a half saved file: what ran before keeps running
+                                (log/line (:services @tenant) "error" "reread:" (ex-message e)))))
+                       (recur now)))))
+    (.setDaemon true)
+    (.start)))
+
 (defn start!
   "Start the fake tenant. opts:
     :port 8080 (0 = any)  :bind \"127.0.0.1\" (0.0.0.0 for containers; set :public-url to what they see)
@@ -508,6 +585,7 @@
     :frodo nil (a Frodo export to load instead)  :fr-config nil (a fr-config-manager folder instead)
     :log nil (function of one line, see sling.log; -main prints)
     :services nil (path of a services.edn to use instead of <dir>/services.edn)
+    :overrides nil (path of the file the debug page writes, see sling.overrides)
     :modules all-modules  :public-url \"http://127.0.0.1:<port>\"  :token-format :jwt | :opaque
     :cookie-name \"iPlanetDirectoryPro\"  :dev-token \"local-dev\"  :access-ttl 3600
     :cors-origins nil (SPA origins allowed to call with credentials; default any localhost page)
@@ -516,15 +594,14 @@
   [{:keys [port bind dir realm frodo fr-config services log] :or {port 8080 bind "127.0.0.1" dir "tenant"} :as o}]
   (when (and fr-config (:write o))
     (throw (ex-info "--write is for Frodo exports; a fr-config folder is read only" {})))
-  (let [local (if services (edn/read-string (slurp services)) {})
-        t (load-realms {:dir dir :frodo frodo :fr-config fr-config} realm local)
+  (let [source {:dir dir :frodo frodo :fr-config fr-config :realm realm :services services :overrides (:overrides o)}
+        t (load-config source)
         default-realm (:realm t)
         http (HttpServer/create (InetSocketAddress. ^String bind (int port)) 0)
         port (.getPort (.getAddress http))
         opts (merge {:modules all-modules :public-url (str "http://127.0.0.1:" port) :token-format :jwt
                      :cookie-name "iPlanetDirectoryPro" :dev-token "local-dev"}
-                    (dissoc o :port :bind :dir :realm :services :log))
-        t (update t :services add-local local)
+                    (dissoc o :port :bind :dir :realm :services :log :overrides))
         ;; how a script's call to this tenant's own URL gets here
         self {:public (:public-url opts)
               :local (str "http://" (if (= "0.0.0.0" bind) "127.0.0.1" bind) ":" port)}
@@ -533,28 +610,40 @@
         env {:tenant tenant :idm idm :links (atom {}) :sync-log (atom []) :connectors (atom {})}
         internal {:security {:authenticationId "sling" :authorization {:id "sling" :component "internal/user"
                                                                              :roles ["internal/role/openidm-admin"]}}}
-        _ (swap! tenant update :services assoc :idm idm :realm default-realm :outbox (atom []) :public-url (:public-url opts)
-                 :self self :log log
-                 :openidm (fn [op args] (openidm/dispatch env internal 0 op args)))
+        ;; what the services of a running tenant have beyond its sources; it outlives a reread
+        runtime {:idm idm :realm default-realm :outbox (atom []) :public-url (:public-url opts)
+                 :self self :log log :events (log/new-events)
+                 :openidm (fn [op args] (openidm/dispatch env internal 0 op args))}
+        _ (swap! tenant update :services merge runtime)
         _ (log-load @tenant)
         srv {:tenant tenant :openidm env
              :files (when (and frodo (:write o))
                       (into {} (for [r (keys (:realms t))] [r (atom (frodo/provenance frodo r))])))
              :sessions (atom {}) :sso (atom {}) :tokens (atom {}) :codes (atom {}) :idm idm
-             :key (jwt/new-key) :dir (when-not (or frodo fr-config) dir) :realm default-realm :opts opts}
+             :key (jwt/new-key) :dir (when-not (or frodo fr-config) dir) :realm default-realm :opts opts
+             :source source :runtime runtime}
+        srv (assoc srv :change (partial change! srv))
+        requests (atom 0)
         ;; one thread per request: a script may call the tenant while the tenant runs it
         executor (Executors/newCachedThreadPool)]
     (.createContext http "/" (reify HttpHandler
                                (handle [_ ex]
                                  (let [started (System/nanoTime)
                                        req (->request ex)
-                                       res (try (with-cors srv req #(handle srv req))
-                                                (catch Throwable e
-                                                  (log/line (:services @tenant) "error" (str e))
-                                                  (web/error 500 (str e))))]
-                                   (log/line (:services @tenant) "request" (:method req) (:path req) (:status res)
-                                             (str (quot (- (System/nanoTime) started) 1000000) "ms"))
-                                   (send! ex res)))))
+                                       ;; the page's own requests are not news
+                                       quiet? (ui/path? (:path req))]
+                                   (binding [log/*request* (when-not quiet? (swap! requests inc))]
+                                     (let [res (try (with-cors srv req #(handle srv req))
+                                                    (catch Throwable e
+                                                      (log/line (:services @tenant) "error" (str e))
+                                                      (web/error 500 (str e))))]
+                                       (when-not quiet?
+                                         (log/event (:services @tenant) "request"
+                                                    (-> (select-keys req [:method :path :query :body])
+                                                        (assoc :status (:status res) :response (:body res)))
+                                                    (:method req) (:path req) (:status res)
+                                                    (str (quot (- (System/nanoTime) started) 1000000) "ms")))
+                                       (send! ex res)))))))
     (.setExecutor http executor)
     (.start http)
     (assoc srv :server http :executor executor :port port)))
@@ -565,7 +654,8 @@
 
 (defn- cli-opts
   "--port 8080 --bind 127.0.0.1 --dir tenant --frodo <export> --fr-config <folder> --services <edn> --modules oauth,idm --realm alpha,bravo
-  --token-format jwt|opaque --public-url <url> --cookie-name <name> --cors-origins <o1,o2> --write true; bare args are port then dir."
+  --token-format jwt|opaque --public-url <url> --cookie-name <name> --cors-origins <o1,o2> --write true
+  --debug <port, 0 = no debugger> --overrides <edn>; bare args are port then dir."
   [args]
   (loop [[a b & more :as as] args o {} bare []]
     (cond
@@ -573,9 +663,33 @@
       (str/starts-with? a "--") (recur more (assoc o (keyword (subs a 2)) b) bare)
       :else (recur (rest as) o (conj bare a)))))
 
+(defn- free? [port]
+  (try (with-open [s (ServerSocket.)]
+         (.bind s (InetSocketAddress. "127.0.0.1" (int port)))
+         true)
+       (catch java.io.IOException _ false)))
+
+(defonce ^{:doc "The server `-main` started, for the REPL (sling.dev)."} running (atom nil))
+
+(defn- serve-repl!
+  "An nREPL into this process, on a free port of 127.0.0.1. .nrepl-port names it when no other
+  REPL already claimed that file."
+  []
+  (let [port (:port (nrepl/start-server :bind "127.0.0.1" :port 0))
+        f (io/file ".nrepl-port")]
+    (when-not (.exists f)
+      ;; a directory nobody may write to (a container) costs the file, not the server
+      (try (spit f port) (.deleteOnExit f) (catch java.io.IOException _)))
+    port))
+
 (defn -main [& args]
-  (let [{:keys [port modules token-format cors-origins write] :as o} (cli-opts args)
-        s (start! (cond-> (assoc o :port (Integer/parseInt (or port "8080")) :log println)
+  (let [{:keys [port modules token-format cors-origins write debug] :as o} (cli-opts args)
+        debug (Integer/parseInt (or debug "9229"))
+        debug (cond (zero? debug) nil
+                    (free? debug) (reset! script/debug-port debug)
+                    :else (println "debugger: port" debug "is busy, no breakpoints in this run (--debug <port>)"))
+        s (start! (cond-> (assoc o :port (Integer/parseInt (or port "8080")) :log println
+                                 :overrides (or (:overrides o) "local/overrides.edn") :debug debug)
                     cors-origins (assoc :cors-origins (str/split cors-origins #","))
                     write (assoc :write (= "true" write))
                     modules (assoc :modules (set (map keyword (str/split modules #","))))
@@ -585,4 +699,11 @@
                    (:fr-config o) (str "fr-config " (:fr-config o))
                    :else (str "dir " (:dir s)))
              "modules" (str/join "," (sort (map name (get-in s [:opts :modules])))))
+    ;; built now, not at the first script, so an IDE can attach before sign-in
+    (when debug @script/engine)
+    (reset! running s)
+    (watch! s)
+    (println "page     " (str (get-in s [:opts :public-url]) "/sling/ui"))
+    (when debug (println (str "debugger  127.0.0.1:" debug)))
+    (println (str "repl      127.0.0.1:" (serve-repl!)))
     @(promise)))

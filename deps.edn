@@ -2,7 +2,10 @@
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
         cheshire/cheshire {:mvn/version "5.13.0"}
         org.graalvm.polyglot/polyglot {:mvn/version "24.1.1"}
-        org.graalvm.polyglot/js-community {:mvn/version "24.1.1" :extension "pom"}}
+        org.graalvm.polyglot/js-community {:mvn/version "24.1.1" :extension "pom"}
+        ;; the debugger of `bb serve`, and its REPL
+        org.graalvm.polyglot/inspect-community {:mvn/version "24.1.1" :extension "pom"}
+        nrepl/nrepl {:mvn/version "1.3.0"}}
  :aliases
  ;; Spring Security's own token checking (JwtDecoders, the path a Spring Boot resource server
  ;; takes) is in :test so the tests prove a real consumer accepts the fake's tokens. The REPL

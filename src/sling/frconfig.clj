@@ -98,7 +98,8 @@
      (let [f (when (and (map? v) (string? (:file v))) (io/file dir (:file v)))]
        (cond
          (not (and f (.isFile f))) v
-         (:type v) (-> v (dissoc :file) (assoc :source (slurp f)))
+         ;; the file rides along as metadata, for the debugger, and never shows in the config
+         (:type v) (-> v (dissoc :file) (assoc :source (slurp f)) (vary-meta assoc :script-file (str f)))
          (= [:file] (keys v)) (slurp f)
          :else v)))
    x))
@@ -160,7 +161,8 @@
      :scripts (into {} (for [f (json-files (io/file scripts "scripts-config"))
                              :let [m (read-json f)
                                    src (some->> (get-in m [:script :file]) (io/file scripts))]]
-                         [(:_id m) {:meta (dissoc m :script) :source (if (some-> src .isFile) (slurp src) "")}]))
+                         [(:_id m) (cond-> {:meta (dissoc m :script) :source ""}
+                                     (some-> src .isFile) (assoc :source (slurp src) :file (str src)))]))
      :clients (agents dir "OAuth2Client" ctx)
      :trusted-issuers (agents dir "TrustedJwtIssuer" ctx)
      :oauth2 (service dir "oauth-oidc" ctx)
@@ -194,12 +196,12 @@
 
 (defn load-tenant
   "The environment folder `root` as the tenant of `realm`. `local` is the services.edn map: its
-  :esv and :secrets count when &{..} is resolved."
+  :esv and :secrets count when &{..} is resolved, its :env fills ${NAME} before .env does."
   ([root realm] (load-tenant root realm {}))
   ([root realm local]
    (let [file-env (dotenv root)
          missing (atom #{})
-         ctx {:env #(or (System/getenv %) (get file-env %)) :missing missing}
+         ctx {:env #(or (get (:env local) %) (System/getenv %) (get file-env %)) :missing missing}
          variables (esv-files root "esvs/variables" ctx #(or (:valueBase64 %) (some-> (:value %) b64)))
          secrets (esv-files root "esvs/secrets" ctx secret-value)
          ctx (assoc ctx :esvs (merge variables secrets (:esv local) (:secrets local)))

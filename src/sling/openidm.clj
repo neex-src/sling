@@ -48,7 +48,8 @@
 (defn- run-script [env ctx depth cfg what vars]
   (let [r (idmscript/run (script-of cfg what) (assoc vars :context ctx)
                          (fn [op args] (dispatch env ctx (inc depth) op args))
-                         (:services @(:tenant env)))]
+                         (:services @(:tenant env))
+                         (:script-file (meta cfg)))]
     (doseq [{:keys [level message]} (:logs r)] (log/line (:services @(:tenant env)) "script" what level message))
     (when-let [e (:error r)] (fail (:code e) (str what ": " (:message e))))
     r))
