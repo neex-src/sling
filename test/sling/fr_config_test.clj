@@ -40,6 +40,7 @@
                  (HttpResponse$BodyHandlers/ofString))]
     {:status (.statusCode r)
      :cookie (.orElse (.firstValue (.headers r) "set-cookie") nil)
+     :cookies (vec (.allValues (.headers r) "set-cookie"))
      :location (.orElse (.firstValue (.headers r) "location") nil)
      :body (try (json/parse-string (.body r) true) (catch Exception _ (.body r)))}))
 
@@ -161,3 +162,36 @@
   (let [get-token #(call "GET" (str "/openidm/endpoint/tokenFor?id=orders-service&secret=" %) :headers bearer)]
     (is (string? (get-in (get-token "orders-secret") [:body :access_token])))
     (is (= 401 (:status (get-token "wrong"))))))
+
+(defn- add-journey!
+  "A journey of `steps` [type config] in a row, ending in `end`."
+  [journey steps end]
+  (let [ids (for [i (range (count steps))] (str journey i))]
+    (swap! (:tenant *srv*)
+           (fn [t]
+             (-> t
+                 (assoc-in [:realms "alpha" :trees journey]
+                           {:entryNodeId (first ids)
+                            :nodes (into {} (for [[[type _] id nxt] (map vector steps ids (concat (rest ids) [end]))]
+                                              [(keyword id) {:nodeType type :connections {:outcome nxt}}]))})
+                 (update-in [:realms "alpha" :nodes] merge (zipmap ids (map second steps))))))))
+
+(defn- run-journey [journey & {:keys [headers]}]
+  (call "POST" (str "/am/json/realms/root/realms/alpha/authenticate?authIndexType=service&authIndexValue=" journey)
+        :headers headers))
+
+(deftest cookies-failure-url-and-the-session-you-have
+  (add-journey! "Cookie" [["AnonymousUserNode" {}]
+                          ["SetCustomCookieNode" {:name "seen" :value "1" :domain "tenant.example" :maxAge "60" :useHttpOnlyCookie true}]]
+                engine/success-id)
+  (is (= "seen=1; Path=/; Max-Age=60; HttpOnly" (second (:cookies (run-journey "Cookie"))))
+      "a domain this host is not under is left out")
+  (add-journey! "Refused" [["SetFailureUrlNode" {:failureUrl "https://shop.example.test/no"}]] engine/failure-id)
+  (is (= {:failureUrl "https://shop.example.test/no"} (get-in (run-journey "Refused") [:body :detail])))
+  (add-journey! "Again" [["SessionDataNode" {:sessionDataKey "UserId" :sharedStateKey "username"}]] engine/success-id)
+  (let [cookie (first (str/split (:cookie (login "alpha" "ana" "ana-pw")) #";"))
+        again (run-journey "Again" :headers {"Cookie" cookie})]
+    (is (= "ana" (get-in (call "POST" "/am/json/realms/root/realms/alpha/sessions?_action=getSessionInfo"
+                                :headers {"Content-Type" "application/json"}
+                                :body {:tokenId (get-in again [:body :tokenId])})
+                         [:body :username])))))

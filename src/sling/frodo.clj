@@ -18,6 +18,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.walk]
+            [sling.device]
             [sling.engine :as engine]
             [sling.frconfig :as frconfig]
             [sling.mfa]

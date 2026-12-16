@@ -72,10 +72,53 @@ function leave(s, o) {
   out.submit();
 }
 
+// ---- passkeys and the device profile: the page answers these itself
+
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const int8 = buffer => new Int8Array(buffer).join(',');
+const utf8 = buffer => new TextDecoder().decode(buffer);
+
+async function ceremony(d) {
+  if (!window.PublicKeyCredential) return 'unsupported';
+  const common = { challenge: unb64(d.challenge), timeout: Number(d.timeout) };
+  if (d._action === 'webauthn_registration') {
+    const c = await navigator.credentials.create({ publicKey: { ...common,
+      rp: { id: d._relyingPartyId, name: d.relyingPartyName },
+      user: { id: unb64(d.userId), name: d.userName, displayName: d.displayName },
+      pubKeyCredParams: d._pubKeyCredParams, authenticatorSelection: d._authenticatorSelection,
+      attestation: d.attestationPreference } });
+    return [utf8(c.response.clientDataJSON), int8(c.response.attestationObject), c.id].join('::');
+  }
+  const c = await navigator.credentials.get({ publicKey: { ...common,
+    rpId: d._relyingPartyId, userVerification: d.userVerification,
+    allowCredentials: d._allowCredentials.map(a => ({ type: a.type, id: new Int8Array(a.id) })) } });
+  return [utf8(c.response.clientDataJSON), int8(c.response.authenticatorData), int8(c.response.signature), c.id,
+          c.response.userHandle ? utf8(c.response.userHandle) : ''].join('::');
+}
+
+async function passkey(s, data) {
+  f.replaceChildren(el('p', { textContent: 'Waiting for your passkey ...' }));
+  const answer = await ceremony(data).catch(e => 'ERROR::' + e.name + ':' + e.message);
+  s.callbacks.find(c => c.type === 'HiddenValueCallback').input[0].value = answer;
+  await authenticate(s);
+}
+
+function deviceProfile() {
+  const identifier = localStorage.getItem('sling.device') || crypto.randomUUID?.() || String(Math.random()).slice(2);
+  localStorage.setItem('sling.device', identifier);
+  return JSON.stringify({ identifier, metadata: { browser: { userAgent: navigator.userAgent },
+                                                   platform: { platform: navigator.platform } }, location: {} });
+}
+
 function render(s) {
   const away = s.callbacks.find(c => c.type === 'RedirectCallback');
   if (away) return leave(s, Object.fromEntries(away.output.map(x => [x.name, x.value])));
   state = s;
+  const data = s.callbacks.find(c => c.type === 'MetadataCallback')?.output[0].value;
+  if (data?._type === 'WebAuthn') return passkey(s, data);
+  const profiles = s.callbacks.filter(c => c.type === 'DeviceProfileCallback');
+  profiles.forEach(c => c.input[0].value = deviceProfile());
+  if (profiles.length && s.callbacks.every(c => !c.input || c.type === 'DeviceProfileCallback')) return authenticate(s);
   f.replaceChildren();
   let choices = false;
   s.callbacks.forEach((c, i) => {
@@ -90,7 +133,12 @@ function render(s) {
       f.append(el('p', {}, el('a', { href: o.value, textContent: 'Add to your authenticator app' })),
                el('p', { textContent: 'or type this key: ' + new URL(o.value).searchParams.get('secret') }));
     }
-    if (!c.input || c.type === 'HiddenValueCallback') return;   // hidden values go back as they came
+    if (c.type === 'PollingWaitCallback') {
+      f.append(el('p', { textContent: o.message }));
+      setTimeout(() => { if (state === s) authenticate(s); }, Number(o.waitTime));
+      return;
+    }
+    if (!c.input || c.type === 'HiddenValueCallback' || c.type === 'DeviceProfileCallback') return;   // go back as they are
     if (c.type === 'ConfirmationCallback') {
       (o.options || []).forEach((name, j) => {
         const b = el('button', { textContent: name });
@@ -108,7 +156,9 @@ function render(s) {
     (o.failedPolicies || []).forEach(p => f.append(el('p', { className: 'msg', textContent: typeof p === 'string' ? p : JSON.stringify(p) })));
   });
   // a suspended journey waits for its mail link: there is nothing to send
-  if (!choices && !s.callbacks.some(c => c.type === 'SuspendedTextOutputCallback')) f.append(el('button', { textContent: 'Next' }));
+  if (!choices && !s.callbacks.some(c => ['SuspendedTextOutputCallback', 'PollingWaitCallback'].includes(c.type))) {
+    f.append(el('button', { textContent: 'Next' }));
+  }
   f.querySelector('input, select')?.focus();
 }
 
@@ -127,6 +177,7 @@ f.addEventListener('submit', async e => {
 async function step([status, b]) {
   if (b.callbacks) return render(b);
   if (status === 200 && b.tokenId) return signedIn(b.tokenId);
+  if (b.detail?.failureUrl) { location.href = b.detail.failureUrl; return; }
   const again = state !== null;
   state = null;
   m.textContent = b.message || 'Login failure';

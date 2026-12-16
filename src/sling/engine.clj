@@ -94,17 +94,24 @@
   (into {} (for [{:keys [meta source]} (vals (:scripts tenant)) :when (= "LIBRARY" (:context meta))]
              [(:name meta) source])))
 
+(defn run-node-script
+  "Run a tenant script on the journey's state, as a node does, and log what it said."
+  [tenant session all-inputs {:keys [source meta]} opts]
+  (let [r (if (= "GROOVY" (:language meta))
+            {:error (str "script " (pr-str (:name meta)) " is Groovy, which sling does not run")}
+            (script/run-script source
+                               {:shared (:shared session) :transient (:transient session)
+                                :request (:request session) :existing-session (:existing session)
+                                :callbacks (or all-inputs [])}
+                               (assoc (:services tenant) :libraries (libraries tenant))
+                               (merge {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta)} opts)))]
+    (doseq [{:keys [level message]} (:logs r)]
+      (log/line (:services tenant) "script" (:name meta) level message))
+    r))
+
 (defmethod run-node "ScriptedDecisionNode" [{:keys [tenant session config all-inputs]}]
-  (if-let [{:keys [source meta]} (get-in tenant [:scripts (:script config)])]
-    (let [r (if (= "GROOVY" (:language meta))
-              {:error (str "script " (pr-str (:name meta)) " is Groovy, which sling does not run")}
-              (script/run-script source
-                                 {:shared (:shared session) :transient (:transient session)
-                                  :request (:request session) :callbacks (or all-inputs [])}
-                                 (assoc (:services tenant) :libraries (libraries tenant))
-                                 {:legacy (= "1.0" (:evaluatorVersion meta)) :name (:name meta)}))
-          _ (doseq [{:keys [level message]} (:logs r)]
-              (log/line (:services tenant) "script" (:name meta) level message))
+  (if-let [{:keys [meta] :as found} (get-in tenant [:scripts (:script config)])]
+    (let [r (run-node-script tenant session all-inputs found {})
           allowed (set (or (:outcomes config) ["true" "false"]))
           a (:action r)]
       (cond
@@ -195,7 +202,9 @@
                                (update :shared merge (:shared r))
                                (update :transient merge (:transient r))
                                (update :props merge (:props r))
-                               (cond-> (:message r) (assoc :error-message (:message r)))
+                               (cond-> (:message r) (assoc :error-message (:message r))
+                                       (:failure-url r) (assoc :failure-url (:failure-url r))
+                                       (:cookies r) (update :cookies (fnil into []) (:cookies r)))
                                (assoc :pending nil)
                                (step! t (cond-> {:journey (:journey s) :node name :outcome (:outcome r)}
                                           (seq (:logs r)) (assoc :logs (:logs r)))))
@@ -212,14 +221,16 @@
   res)
 
 (defn start
-  "Begin `journey` for a request {:headers {name [v]} :parameters {name [v]} :cookies {name v}}."
+  "Begin `journey` for a request {:headers {name [v]} :parameters {name [v]} :cookies {name v}
+  :existing {property value}} (:existing: the session the caller already has)."
   [t journey request]
   (let [tree (get-in t [:trees journey])]
     (ended t journey
            (if (or (nil? tree) (false? (:enabled tree)))
              (fail nil "Tree does not exist")
              (advance t {:journey journey :node (:entryNodeId tree) :stack [] :shared {} :transient {} :props {}
-                         :request (merge {:headers {} :parameters {} :cookies {}} request) :trace []}
+                         :existing (:existing request {})
+                         :request (merge {:headers {} :parameters {} :cookies {}} (dissoc request :existing)) :trace []}
                       nil)))))
 
 (defn resume

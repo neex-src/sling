@@ -2,7 +2,8 @@
   "Second factors and suspended journeys, from the node reference:
 
     OneTimePasswordGeneratorNode  OneTimePasswordSmtpSenderNode  OneTimePasswordSmsSenderNode
-    OneTimePasswordCollectorDecisionNode  OathRegistrationNode  OathTokenVerifierNode  EmailSuspendNode
+    OneTimePasswordCollectorDecisionNode  OathRegistrationNode  OathDeviceStorageNode
+    OathTokenVerifierNode  EmailSuspendNode
 
   Nothing leaves the machine: mail and SMS land in the outbox (GET /sling/outbox), with the
   code or the resume link. OATH is real TOTP/HOTP (RFC 6238/4226), so an authenticator app works;
@@ -74,8 +75,10 @@
   (let [u (current-user tenant session)]
     (cond
       (nil? u) {:outcome "failureOutcome"}
-      (seq inputs) (do (save-device! tenant session u (get-in session [:shared "sling.oathPending"]))
-                       {:outcome "successOutcome" :shared {"sling.oathPending" nil}})
+      (seq inputs) (if (:postponeDeviceProfileStorage config)
+                     {:outcome "successOutcome"}   ; OathDeviceStorageNode saves it
+                     (do (save-device! tenant session u (get-in session [:shared "sling.oathPending"]))
+                         {:outcome "successOutcome" :shared {"sling.oathPending" nil}}))
       :else
       (let [secret (bytes->hex (let [b (byte-array (max 20 (quot (or (:minSharedSecretLength config) 32) 2)))] (.nextBytes rng b) b))
             label (if (= "EMAIL_ADDRESS" (:accountName config)) (:mail u) (:userName u))
@@ -88,6 +91,14 @@
          :callbacks [{:type "TextOutputCallback" :args {:messageType 0 :message "Scan the QR code image below with the ForgeRock Authenticator app to register your device with your login."}}
                      {:type "HiddenValueCallback" :args {:id "mfaDeviceRegistration" :value uri}}
                      {:type "ConfirmationCallback" :args {:prompt "" :options ["Next"]}}]}))))
+
+(defmethod engine/run-node "OathDeviceStorageNode" [{:keys [tenant session]}]
+  (let [u (current-user tenant session)
+        device (get-in session [:shared "sling.oathPending"])]
+    (if (and u device)
+      (do (save-device! tenant session u device)
+          {:outcome "successOutcome" :shared {"sling.oathPending" nil}})
+      {:outcome "failureOutcome"})))
 
 (defmethod engine/run-node "OathTokenVerifierNode" [{:keys [tenant session config inputs]}]
   (let [u (current-user tenant session)
