@@ -66,7 +66,8 @@
     (web/error 403 "the debug page answers only http://localhost on this machine")
     (try
       (case [method path]
-        ["GET" "/sling/ui"] (web/html (slurp (io/resource "sling/ui.html")))
+        ["GET" "/sling/ui"] (assoc-in (web/html (slurp (io/resource "sling/ui.html")))
+                                           [:headers "X-Frame-Options"] "DENY")
         ["GET" "/sling/api/events"] (web/json 200 (events srv req))
         ["GET" "/sling/api/state"] (web/json 200 (state srv))
         ["GET" "/sling/api/check"] (web/json 200 (check srv))

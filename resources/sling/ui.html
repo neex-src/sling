@@ -69,15 +69,15 @@ function editable(value, save) {
   const td = h("td", { class: "edit", title: "double click to change" }, show(value ?? ""));
   td.ondblclick = () => {
     if (td.querySelector("textarea")) return;
-    const box = h("textarea", { rows: 1 });
-    sandbox.value = show(value ?? "");
-    sandbox.style.height = Math.min(12, box.value.split("\n").length + 1) + "em";
-    sandbox.onkeydown = ev => {
-      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); save(box.value); }
+    const field = h("textarea", { rows: 1 });
+    field.value = show(value ?? "");
+    field.style.height = Math.min(12, field.value.split("\n").length + 1) + "em";
+    field.onkeydown = ev => {
+      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); save(field.value); }
       if (ev.key === "Escape") render();
     };
-    td.replaceChildren(box);
-    sandbox.focus();
+    td.replaceChildren(field);
+    field.focus();
   };
   return td;
 }
