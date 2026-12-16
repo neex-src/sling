@@ -208,6 +208,7 @@
                                (update :shared merge (:shared r))
                                (update :transient merge (:transient r))
                                (update :props merge (:props r))
+                               (update :session-limits merge (:session-limits r))
                                (cond-> (:message r) (assoc :error-message (:message r))
                                        (:failure-url r) (assoc :failure-url (:failure-url r))
                                        (:cookies r) (update :cookies (fnil into []) (:cookies r)))

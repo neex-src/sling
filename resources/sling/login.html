@@ -88,6 +88,7 @@ async function ceremony(d) {
       rp: { id: d._relyingPartyId, name: d.relyingPartyName },
       user: { id: unb64(d.userId), name: d.userName, displayName: d.displayName },
       pubKeyCredParams: d._pubKeyCredParams, authenticatorSelection: d._authenticatorSelection,
+      excludeCredentials: (d._excludeCredentials || []).map(a => ({ type: a.type, id: new Int8Array(a.id) })),
       attestation: d.attestationPreference } });
     return [utf8(c.response.clientDataJSON), int8(c.response.attestationObject), c.id].join('::');
   }

@@ -18,8 +18,8 @@
   Conventions taken from the docs: the username goes to shared state `username`, the password to
   transient `password`, collected profile fields to `objectAttributes` (shared, the password in the
   transient copy), the identified user's id to shared `_id`. The login count is kept on the user
-  under _meta/loginCount (the real property is not in the docs); retries live in shared
-  `<nodeId>.retryCount`."
+  under _meta/loginCount (the real property is not in the docs). Retries are counted on the user
+  (retryLimitNodeCount), or in shared `<nodeId>.retryCount` when the node does not save them."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [sling.engine :as engine]
@@ -215,7 +215,7 @@
 
 (defmethod engine/run-node "AccountActiveDecisionNode" [ctx]
   (let [u (the-user ctx)]
-    {:outcome (if (and u (= "active" (:accountStatus u))) "true" "false")}))
+    {:outcome (if (and u (= "active" (or (:accountStatus u) "active"))) "true" "false")}))
 
 (defmethod engine/run-node "QueryFilterDecisionNode" [{:keys [config] :as ctx}]
   (if-let [u (the-user ctx)]
@@ -257,10 +257,20 @@
         amount (or (:amount config) 1)]
     {:outcome (if (if (= "EVERY" (:interval config)) (and (pos? n) (zero? (mod n amount))) (= n amount)) "true" "false")}))
 
-(defmethod engine/run-node "RetryLimitDecisionNode" [{:keys [config session]}]
-  (let [k (str (:_id config) ".retryCount")
-        n (inc (or (get-in session [:shared k]) 0))]
-    {:outcome (if (< n (or (:retryLimit config) 3)) "Retry" "Reject") :shared {k n}}))
+;; `retryLimit` retries are allowed: with 3, the fourth failure is rejected
+(defmethod engine/run-node "RetryLimitDecisionNode" [{:keys [config tenant session] :as ctx}]
+  (let [outcome #(if (<= % (or (:retryLimit config) 3)) "Retry" "Reject")]
+    (if (false? (:incrementUserAttributeOnFailure config))
+      (let [k (str (:_id config) ".retryCount")
+            n (inc (or (get-in session [:shared k]) 0))]
+        {:outcome (outcome n) :shared {k n}})
+      ;; the count stays on the user until a journey holding this node succeeds
+      (if-let [u (the-user ctx)]
+        (let [n (inc (or (:retryLimitNodeCount u) 0))]
+          (idm/patch! (idm-of tenant) (identity-type tenant session config) (:_id u)
+                      [{:operation "replace" :field "/retryLimitNodeCount" :value n}])
+          {:outcome (outcome n)})
+        {:error "Retry Limit Decision: no user to keep the retry count on"}))))
 
 (defmethod engine/run-node "AccountLockoutNode" [{:keys [tenant session config] :as ctx}]
   (when-let [u (the-user ctx)]
@@ -269,12 +279,23 @@
   {:outcome "outcome"})
 
 (defmethod engine/run-node "SetSessionPropertiesNode" [{:keys [config]}]
-  {:outcome "outcome" :props (into {} (map (fn [[k v]] [(name k) (str v)]) (:properties config)))})
+  {:outcome "outcome"
+   :props (into {} (map (fn [[k v]] [(name k) (str v)]) (:properties config)))
+   ;; minutes; they replace the realm's session limits, the last node wins
+   :session-limits (into {} (filter (comp number? val)) (select-keys config [:maxSessionTime :maxIdleTime]))})
 
 ;; ---- zero page login -----------------------------------------------------------------------
 
+(defn- rfc2047
+  "A header value, out of its `=?UTF-8?B?...?=` wrapping when it has one."
+  [v]
+  (if-let [[_ b64] (re-matches #"(?i)=\?UTF-8\?B\?([A-Za-z0-9+/=]*)\?=" v)]
+    (String. (.decode (java.util.Base64/getDecoder) ^String b64) "UTF-8")
+    v))
+
 (defmethod engine/run-node "ZeroPageLoginNode" [{:keys [config session]}]
-  (let [header (fn [name] (get-in session [:request :headers (str/lower-case name)]))
+  (let [header (fn [name] (for [v (get-in session [:request :headers (str/lower-case name)]) :when (not (str/blank? v))]
+                            (rfc2047 v)))
         users (header (or (:usernameHeader config) "X-OpenAM-Username"))
         passwords (header (or (:passwordHeader config) "X-OpenAM-Password"))
         referer (first (header "Referer"))
@@ -302,14 +323,12 @@
 (defmethod engine/run-node "SetFailureUrlNode" [{:keys [config]}]
   {:outcome "outcome" :failure-url (:failureUrl config)})
 
-(defn- timer-key [config] (or (:startTimeAttribute config) "TimerNodeStartTime"))
-
 (defmethod engine/run-node "TimerStartNode" [{:keys [config]}]
-  {:outcome "outcome" :shared {(timer-key config) (System/currentTimeMillis)}})
+  {:outcome "outcome" :shared {(:startTimeProperty config) (System/currentTimeMillis)}})
 
 (defmethod engine/run-node "TimerStopNode" [{:keys [config session tenant]}]
-  (when-let [start (get-in session [:shared (timer-key config)])]
-    (log/line (:services tenant) "timer" (timer-key config) (str (- (System/currentTimeMillis) start) " ms")))
+  (when-let [start (get-in session [:shared (:startTimeProperty config)])]
+    (log/line (:services tenant) "timer" (:metricKey config) (str (- (System/currentTimeMillis) start) " ms")))
   {:outcome "outcome"})
 
 (defmethod engine/run-node "PollingWaitNode" [{:keys [config session inputs]}]
@@ -353,9 +372,12 @@
         secret (get-in session [:transient "password"])]
     {:outcome (if (and agent secret (= secret (:secret agent))) "true" "false")}))
 
-(defmethod engine/run-node "PassthroughAuthenticationNode" [{:keys [tenant session]}]
-  (let [user (get-in session [:shared "username"])
-        password (get-in session [:transient "password"])]
+(defmethod engine/run-node "PassthroughAuthenticationNode" [{:keys [tenant session config]}]
+  (let [attrs (obj-attrs session)
+        ;; the configured attribute when the journey collected it, else username / password
+        pick (fn [state k fallback] (or (get state k) (get attrs (keyword k)) (get attrs k) (get state fallback)))
+        user (pick (:shared session) (or (:identityAttribute config) "userName") "username")
+        password (pick (:transient session) (or (:passwordAttribute config) "password") "password")]
     {:outcome (cond (not (and (seq user) (seq password))) "MISSING_INPUT"
                     (= password (get-in tenant [:services :users user :password])) "AUTHENTICATED"
                     :else "FAILED")}))

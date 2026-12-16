@@ -142,8 +142,27 @@
         username (get-in session [:shared "username"])
         user (when username (idm/find-by idm (str realm "_user") :userName username))]
     (swap! sso assoc id {:username username :user-id (or (:_id user) username) :user user :realm realm
-                         :props (:props session) :auth-time (jwt/now)})
+                         :props (:props session) :limits (:session-limits session) :auth-time (jwt/now)})
     [id (str (:cookie-name opts) "=" id "; Path=/; HttpOnly; SameSite=Lax")]))
+
+(defn- holds-retry-limit?
+  "Whether `journey`, or a journey inside it, has a Retry Limit Decision."
+  [t journey seen]
+  (some (fn [[id {:keys [nodeType]}]]
+          (or (= nodeType "RetryLimitDecisionNode")
+              (when (= nodeType "InnerTreeEvaluatorNode")
+                (let [inner (:tree (get-in t [:nodes (name id)]))]
+                  (when-not (seen inner) (holds-retry-limit? t inner (conj seen inner)))))))
+        (get-in t [:trees journey :nodes])))
+
+(defn- reset-retries!
+  "Signing in through such a journey clears the failed attempts saved on the user."
+  [{:keys [idm]} t realm {:keys [journey shared]}]
+  (let [type (str realm "_user")
+        username (get shared "username")]
+    (when-let [u (and username (holds-retry-limit? t journey #{journey}) (idm/find-by idm type :userName username))]
+      (when (:retryLimitNodeCount u)
+        (idm/patch! idm type (:_id u) [{:operation "replace" :field "/retryLimitNodeCount" :value 0}])))))
 
 (defn- set-cookie
   "The Set-Cookie header for a Set Custom Cookie node's settings. A domain the page is not served
@@ -177,7 +196,10 @@
         res (cond
               suspended-id
               (if-let [s (waiting (str "suspended:" suspended-id))]
-                (do (swap! sessions dissoc (str "suspended:" suspended-id)) (engine/resume-suspended t s))
+                (do (swap! sessions dissoc (str "suspended:" suspended-id))
+                    (if (some-> (:expires s) (< (jwt/now)))
+                      {:status :failure :reason "the suspended journey has expired" :session nil}
+                      (engine/resume-suspended t s)))
                 {:status :failure :reason "unknown or used suspendedId" :session nil})
               (:authId in)
               (if-let [s (waiting (:authId in))]
@@ -190,12 +212,15 @@
                                         :sessionProperties (get-in res [:session :props])}})]
     (when (and (:authId in) (waiting (:authId in)) (not= :callbacks (:status res))) (swap! sessions dissoc (:authId in)))
     (case (:status res)
-      :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id])) (assoc (:session res) :realm realm))
+      :suspended (do (swap! sessions assoc (str "suspended:" (get-in res [:suspend :id]))
+                            (assoc (:session res) :realm realm
+                                   :expires (some-> (get-in res [:suspend :minutes]) (* 60) (+ (jwt/now)))))
                      (web/json 200 (merge {:authId (str (UUID/randomUUID)) :callbacks (:callbacks res)} dbg)))
       :callbacks (let [id (str (UUID/randomUUID))]
                    (swap! sessions assoc id (assoc (:session res) :realm realm))
                    (web/json 200 (merge {:authId id :callbacks (:callbacks res)} (:page res) dbg)))
-      :success (let [[id cookie] (sso-from srv realm (:session res))]
+      :success (let [_ (reset-retries! srv t realm (:session res))
+                     [id cookie] (sso-from srv realm (:session res))]
                  (assoc-in (web/json 200 (merge {:tokenId id :successUrl (str "/enduser/?realm=/" realm)
                                                  :realm (str "/" realm)} dbg))
                            [:headers "Set-Cookie"] (into [cookie] (map #(set-cookie req %) (get-in res [:session :cookies])))))
