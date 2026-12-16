@@ -117,6 +117,17 @@
       (swap! (:tenant *srv*) assoc-in [:services :login-origin] "http://localhost:4200")
       (is (str/starts-with? (authorize {}) "http://localhost:4200/shop/demo?goto=")))))
 
+(deftest the-older-logout-address-ends-the-session
+  (let [cookie (first (str/split (:cookie (login "alpha" "ana" "ana-pw")) #";"))
+        logout #(call "GET" (str "/am/UI/Logout" %) :headers {"Cookie" cookie})
+        valid? #(get-in (call "POST" "/am/json/realms/root/realms/alpha/sessions?_action=validate"
+                              :headers {"Cookie" cookie} :body {})
+                        [:body :valid])]
+    (is (true? (valid?)))
+    (is (= [302 "/bye"] ((juxt :status :location) (logout "?goto=%2Fbye"))))
+    (is (false? (valid?)))
+    (is (= 200 (:status (logout "?goto=https%3A%2F%2Fevil.example%2F"))) "an address the realm does not allow")))
+
 (deftest one-realm-when-asked
   (let [s (start :realm "bravo")]
     (try

@@ -4,6 +4,7 @@
     GET  /am/json/serverinfo/*  and  /am/json/serverinfo/version      (Frodo probes both)
     POST /am/json/realms/root/realms/<r>/sessions?_action=validate|getSessionInfo|logout
     GET  /am/XUI/?realm=/<r>&goto=<url>        a bare login page that drives /authenticate
+    GET  /am/UI/Logout?goto=<url>               ends the session
     GET|PUT|DELETE /environment/variables[/<id>]   ESVs; scripts see esv-a-b as esv.a.b
     GET  /environment/secrets[/<id>]           names and metadata only, never values
 
@@ -69,6 +70,19 @@
     (let [goto (str (:goto (web/json-body req)))]
       (web/json 200 {:successURL (if (allowed-goto? srv realm goto) goto (str "/enduser/?realm=/" realm))}))
     (web/error 400 (str "unknown _action " (pr-str (web/param req "_action"))))))
+
+(defn ui-logout
+  "GET /am/UI/Logout, the older address apps and web agents still send people to: the session ends
+  and the browser goes to `goto` when the realm allows it, else to a signed-out page."
+  [{:keys [sso opts tenant] :as srv} req]
+  (let [id (get (web/cookies req) (:cookie-name opts))
+        realm (or (:realm (live-session srv id))
+                  (not-empty (str/replace (str (web/param req "realm")) #"^/" ""))
+                  (:realm @tenant))
+        goto (web/param req "goto")]
+    (swap! sso dissoc id)
+    (assoc-in (if (and goto (allowed-goto? srv realm goto)) (web/redirect goto) (web/html "Signed out."))
+              [:headers "Set-Cookie"] [(str (:cookie-name opts) "=; Path=/; Max-Age=0")])))
 
 (defn sessions [{:keys [sso tenant opts] :as srv} req realm]
   (let [action (web/param req "_action")
