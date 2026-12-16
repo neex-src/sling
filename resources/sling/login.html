@@ -1,0 +1,134 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sling sign-in</title>
+<style>
+  body { font: 16px system-ui; max-width: 26rem; margin: 2rem auto; padding: 0 1rem }
+  label { display: block; margin: .8rem 0 .2rem }
+  input, select { display: block; box-sizing: border-box; width: 100%; padding: .5rem; font: inherit }
+  input[type=checkbox] { width: auto; margin-top: .4rem }
+  button { margin: 1rem .5rem 0 0; padding: .5rem 1rem; font: inherit }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f3f3f3; padding: .6rem }
+  p { overflow-wrap: anywhere }
+  .msg { color: #a33 }
+  nav { margin-top: 3rem; border-top: 1px solid #ddd; color: #666; font-size: .85rem }
+  nav a { margin-right: .6rem }
+</style>
+<h1>Sign in</h1>
+<form id="f"></form>
+<p class="msg" id="m"></p>
+<nav>
+<!--journeys-->
+<p><a href="/sling/outbox?order=newest" target="_blank">mail and SMS the fake sent</a></p>
+</nav>
+<script>
+// Stands in for the hosted login page: one round of /authenticate callbacks at a time.
+const q = new URLSearchParams(location.search);
+const realm = (q.get('realm') || '').replace(/^\//, '');
+const am = '/am/json' + (realm ? '/realms/root/realms/' + encodeURIComponent(realm) : '') + '/';
+const journey = q.get('authIndexValue') ? '?authIndexType=service&authIndexValue=' + encodeURIComponent(q.get('authIndexValue')) : '';
+let url = am + 'authenticate' + (q.get('suspendedId') ? '?suspendedId=' + encodeURIComponent(q.get('suspendedId')) : journey);
+let state = null;
+
+const f = document.getElementById('f');
+const m = document.getElementById('m');
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+
+async function post(to, body) {
+  const r = await fetch(to, { method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json', 'Accept-API-Version': 'resource=2.1, protocol=1.0' },
+    body: body ? JSON.stringify(body) : null });
+  return [r.status, await r.json().catch(() => ({ message: r.statusText }))];
+}
+
+async function authenticate(body) {
+  const answer = await post(url, body);
+  url = am + 'authenticate' + journey;   // a resume link is used once
+  return step(answer);
+}
+
+function field(c, prompt) {
+  const value = c.input[0].value;
+  if (c.type === 'ChoiceCallback') {
+    const s = el('select');
+    (prompt.choices || []).forEach((name, j) => s.append(el('option', { value: j, textContent: name })));
+    s.value = value;
+    return s;
+  }
+  if (c.type === 'BooleanAttributeInputCallback') return el('input', { type: 'checkbox', checked: value === true });
+  const type = c.type.includes('Password') ? 'password' : c.type === 'NumberAttributeInputCallback' ? 'number' : 'text';
+  return el('input', { type, value: value ?? '' });
+}
+
+function render(s) {
+  state = s;
+  f.replaceChildren();
+  let choices = false;
+  s.callbacks.forEach((c, i) => {
+    const o = Object.fromEntries((c.output || []).map(x => [x.name, x.value]));
+    if (c.type.endsWith('TextOutputCallback')) {
+      // messageType 4 is a script for the hosted page, not a text
+      if (o.messageType !== '4') f.append(el('p', { textContent: o.message }));
+      return;
+    }
+    if (c.type === 'HiddenValueCallback' && String(o.value).startsWith('otpauth://')) {
+      // the real page draws this as a QR code; a phone opens the link, a person can type the key
+      f.append(el('p', {}, el('a', { href: o.value, textContent: 'Add to your authenticator app' })),
+               el('p', { textContent: 'or type this key: ' + new URL(o.value).searchParams.get('secret') }));
+    }
+    if (!c.input || c.type === 'HiddenValueCallback') return;   // hidden values go back as they came
+    if (c.type === 'ConfirmationCallback') {
+      (o.options || []).forEach((name, j) => {
+        const b = el('button', { textContent: name });
+        b.dataset.i = i;
+        b.dataset.v = j;
+        f.append(b);
+      });
+      choices = true;
+      return;
+    }
+    const e = field(c, o);
+    e.dataset.i = i;
+    f.append(el('label', {}, o.prompt || c.type, e));
+    (o.failedPolicies || []).forEach(p => f.append(el('p', { className: 'msg', textContent: typeof p === 'string' ? p : JSON.stringify(p) })));
+  });
+  // a suspended journey waits for its mail link: there is nothing to send
+  if (!choices && !s.callbacks.some(c => c.type === 'SuspendedTextOutputCallback')) f.append(el('button', { textContent: 'Next' }));
+  f.querySelector('input, select')?.focus();
+}
+
+f.addEventListener('submit', async e => {
+  e.preventDefault();
+  m.textContent = '';
+  for (const x of f.querySelectorAll('input[data-i], select[data-i]')) {
+    state.callbacks[x.dataset.i].input[0].value =
+      x.type === 'checkbox' ? x.checked : x.tagName === 'SELECT' || x.type === 'number' ? Number(x.value) : x.value;
+  }
+  const b = e.submitter;
+  if (b?.dataset.i) state.callbacks[b.dataset.i].input[0].value = Number(b.dataset.v);
+  await authenticate(state);
+});
+
+async function step([status, b]) {
+  if (b.callbacks) return render(b);
+  if (status === 200 && b.tokenId) return signedIn(b.tokenId);
+  const again = state !== null;
+  state = null;
+  m.textContent = b.message || 'Login failure';
+  if (again) return authenticate();   // as the real page does: the journey starts over
+  f.replaceChildren(el('button', { type: 'button', textContent: 'Try again', onclick: () => location.reload() }));
+}
+
+async function signedIn(tokenId) {
+  if (q.get('goto')) { location.href = q.get('goto'); return; }
+  const [, info] = await post(am + 'sessions?_action=getSessionInfo', { tokenId });
+  const logout = el('button', { type: 'button', textContent: 'Log out', onclick: async () => {
+    await post(am + 'sessions?_action=logout', { tokenId });
+    location.reload();
+  } });
+  f.replaceChildren(el('h2', { textContent: 'Signed in as ' + info.username }),
+                    el('pre', { textContent: JSON.stringify(info.properties, null, 2) }), logout);
+}
+
+authenticate();
+</script>

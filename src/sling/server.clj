@@ -210,6 +210,7 @@
      [(re-pattern (str pre "scripts(?:/([^/]+))?$")) :journeys :scripts]
      [#"^/am/oauth2(?:/realms/root/realms/([^/]+))?/(.+)$" :oauth :oauth]
      [#"^/am/XUI/?$" :am :login-page]
+     [#"^/$" :am :home]
      [#"^/openidm/managed/([^/]+)(?:/([^/]+))?$" :idm :idm]
      [#"^/openidm/endpoint/([^/]+)(?:/(.+))?$" :idm :endpoint]
      [#"^/openidm/system/([^/]+)/([^/]+)(?:/([^/]+))?$" :idm :system]
@@ -247,7 +248,8 @@
                                        (manage srv req r kind (vec (drop 2 m)))
                                        (deny srv req))
             :oauth (oauth/handle srv req (or (second m) (web/param req "realm") "root") (nth m 2))
-            :login-page (am/login-page req)
+            :login-page (am/login-page @tenant)
+            :home (web/redirect "/am/XUI/")
             ;; what a journey export also reads; this tenant has none of them
             :empty (if (allowed? srv req "fr:am:*") (web/json 200 {:result [] :resultCount 0}) (deny srv req))
             :idm (if (allowed? srv req "fr:idm:*")
