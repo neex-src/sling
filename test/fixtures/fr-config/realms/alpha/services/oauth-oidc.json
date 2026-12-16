@@ -1,0 +1,11 @@
+{
+  "_id": "",
+  "_type": { "_id": "oauth-oidc", "name": "OAuth2 Provider", "collection": false },
+  "advancedOIDCConfig": { "alwaysAddClaimsToToken": true },
+  "pluginsConfig": {
+    "accessTokenModificationPluginType": "SCRIPTED",
+    "accessTokenModificationScript": "a0000000-0000-4000-8000-000000000101",
+    "oidcClaimsPluginType": "SCRIPTED",
+    "oidcClaimsScript": "a0000000-0000-4000-8000-000000000102"
+  }
+}

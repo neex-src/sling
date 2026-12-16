@@ -189,16 +189,68 @@
     return modules[name].exports;
   };
 
+  // Java bytes are signed
+  var utf8 = function (s) {
+    var e = encodeURIComponent(s), b = [];
+    for (var i = 0; i < e.length; i++) {
+      var c = e.charCodeAt(i);
+      if (e[i] === "%") { c = parseInt(e.substr(i + 1, 2), 16); i += 2; }
+      b.push(c > 127 ? c - 256 : c);
+    }
+    return b;
+  };
+  var fromUtf8 = function (b) {
+    return decodeURIComponent(Array.prototype.map.call(b, function (x) { return "%" + ("0" + (x & 255).toString(16)).slice(-2); }).join(""));
+  };
+  var bytesOf = function (x) { return typeof x === "string" || x instanceof String ? utf8(String(x)) : Array.prototype.slice.call(x); };
+  var codec = function (url) {
+    var encode = function (x) {
+      var s = call("base64.encode", { bytes: bytesOf(x) });
+      return url ? s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : s;
+    };
+    var bytes = function (s) { return call("base64.decode", { text: String(s).replace(/-/g, "+").replace(/_/g, "/") }); };
+    return { encode: encode, encodeToBytes: function (x) { return utf8(encode(x)); },
+             decodeToBytes: bytes, decode: function (s) { var b = bytes(s); return b === null ? null : fromUtf8(b); } };
+  };
+  var uuid = function () {
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+      var r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16);
+    });
+  };
+  var utils = {
+    base64: codec(false), base64url: codec(true),
+    types: { stringToUint8Array: function (s) { return new Uint8Array(utf8(String(s))); },
+             arrayBufferToString: function (a) { return fromUtf8(new Int8Array(a)); },
+             uint8ArrayToString: function (a) { return fromUtf8(a); } },
+    crypto: {
+      randomUUID: uuid,
+      getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.random() * 4294967296; return a; },
+      subtle: { digest: function (alg, data) { return call("crypto.digest", { alg: String(alg.name || alg), bytes: bytesOf(data) }); } }
+    }
+  };
+  var secrets = {
+    getGenericSecret: function (name) {
+      var v = call("env.get", { key: String(name) });
+      if (v === null) v = call("env.get", { key: String(name).replace(/-/g, ".") });
+      if (v === null) throw new Error("sling: no secret " + name);
+      return { getAsUtf8: function () { return v; }, getAsBytes: function () { return utf8(v); } };
+    }
+  };
+  var jwtAssertion = { generateJwt: function (spec) { return call("jwt.assert", spec); } };
+  var jwtValidator = { validateJwtClaims: function (spec) { return call("jwt.validate", spec); } };
+
   return {
     bindings: {
       nodeState: nodeState, action: action, callbacksBuilder: callbacksBuilder, callbacks: callbacks,
       requestHeaders: requestHeaders, requestParameters: requestParameters, requestCookies: requestCookies,
       idRepository: idRepository, httpClient: httpClient, openidm: openidm, systemEnv: systemEnv,
       logger: logger, existingSession: existingSession, resumedFromSuspend: false,
-      require: require, scriptName: input.scriptName, realm: "/" + input.realm
+      require: require, scriptName: input.scriptName, realm: "/" + input.realm,
+      utils: utils, secrets: secrets, jwtAssertion: jwtAssertion, jwtValidator: jwtValidator, cookieName: "iPlanetDirectoryPro"
     },
     result: function () { return JSON.stringify(out); },
     // for the legacy (1.0) layer in legacy.js, which writes to the same state
-    internals: { out: out, call: call, list: list, input: input, want: want, builder: builder, response: response }
+    internals: { out: out, call: call, list: list, input: input, want: want, builder: builder, response: response,
+                 utf8: utf8, fromUtf8: fromUtf8, uuid: uuid }
   };
 })

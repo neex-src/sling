@@ -39,6 +39,52 @@
 
 (defn- signed-bytes ^bytes [v] (byte-array (map unchecked-byte v)))
 
+(defn- script-key
+  "A signing or encryption key as scripts hand it over: bytes, a JWK, or a secret as base64."
+  [k]
+  (cond
+    (sequential? k) {:secret k}
+    (string? k) {:secret (vec (.decode (Base64/getDecoder) (str/replace (str/replace k "-" "+") "_" "/")))}
+    (= "oct" (:kty k)) {:secret (vec (jwt/unb64url (:k k)))}
+    (or (:secret k) (:jwk k)) k
+    :else {:jwk k}))
+
+(defn- generate-jwt
+  "jwtAssertion.generateJwt: signed, encrypted, or signed and then encrypted."
+  [{:keys [jwtType jwsAlgorithm jweAlgorithm encryptionMethod issuer subject audience type claims validityMinutes
+           signingKey encryptionKey]}]
+  (let [now (jwt/now)
+        body (merge {:iss issuer :sub subject :aud audience :iat now :exp (+ now (* 60 (or validityMinutes 5)))
+                     :jti (str (random-uuid))}
+                    claims)
+        body (into {} (remove (comp nil? val)) body)
+        signed #(jwt/jws {:alg (or jwsAlgorithm "HS256") :typ (or type "JWT")} body (script-key signingKey))
+        sealed (fn [plain extra] (jwt/jwe (merge {:alg (or jweAlgorithm "RSA-OAEP-256") :enc (or encryptionMethod "A256GCM")} extra)
+                                          plain (script-key encryptionKey)))]
+    (case (or jwtType "SIGNED")
+      "SIGNED" (signed)
+      "ENCRYPTED" (sealed (json/generate-string body) {})
+      "SIGNED_THEN_ENCRYPTED" (sealed (signed) {:cty "JWT"}))))
+
+(defn- validate-jwt
+  "jwtValidator.validateJwtClaims: the claims of a token that holds up, else it throws."
+  [{:keys [jwtToken issuer subject audience signingKey encryptionKey]}]
+  (let [token (if (= 5 (count (str/split (str jwtToken) #"\." -1)))
+                (:plain (jwt/jwe-open jwtToken (script-key encryptionKey)))
+                jwtToken)
+        claims (cond
+                 (nil? token) nil
+                 (str/starts-with? token "{") (json/parse-string token true)
+                 (jwt/jws-ok? token (script-key signingKey)) (:claims (jwt/decode token)))
+        audiences (let [a (:aud claims)] (set (if (sequential? a) a [a])))]
+    (cond
+      (nil? claims) (throw (ex-info "jwtValidator: the token cannot be opened or its signature is wrong" {}))
+      (and (:exp claims) (< (:exp claims) (jwt/now))) (throw (ex-info "jwtValidator: the token has expired" {}))
+      (and issuer (not= issuer (:iss claims))) (throw (ex-info "jwtValidator: wrong issuer" {}))
+      (and subject (not= subject (:sub claims))) (throw (ex-info "jwtValidator: wrong subject" {}))
+      (and audience (not (audiences audience))) (throw (ex-info "jwtValidator: wrong audience" {}))
+      :else claims)))
+
 (defn- eq-filter [filter-str]
   (when-let [[_ field v] (re-matches #"/?(\w+) eq '([^']*)'" (str filter-str))]
     [(keyword field) v]))
@@ -102,6 +148,10 @@
     "base64.encode" (.encodeToString (Base64/getEncoder) (signed-bytes (:bytes args)))
     "base64.decode" (try (vec (.decode (Base64/getDecoder) (str (:text args)))) (catch IllegalArgumentException _ nil))
     "jwt.sign" (jwt/jws (:header args) (:claims args) (:key args))
+    "jwt.encrypt" (jwt/jwe (:header args) (:plain args) (:key args))
+    "jwt.open" (jwt/jwe-open (:token args) (:key args))
+    "jwt.assert" (generate-jwt args)
+    "jwt.validate" (validate-jwt args)
     "jwt.read" (some-> (jwt/decode (:token args)) (select-keys [:header :claims]))
     "jwt.verify" (jwt/jws-ok? (:token args) (:key args))
     "openidm.read" (let [[_ n] (re-matches #"managed/user/(.+)" (:path args))]
@@ -117,7 +167,7 @@
   :shared/:transient hold only what the script wrote. With {:legacy true} the script runs with the
   legacy (1.0) bindings of legacy.js layered on top; :name is the script's `scriptName`. :prelude is
   JS run before the script (globals of its context), :return an expression whose value comes back
-  as :value."
+  as :value (`__completion` there is what the script's last expression gave)."
   ([source input services] (run-script source input services {}))
   ([source input services {:keys [legacy prelude-js return] script-name :name}]
    (let [host (reify ProxyExecutable
@@ -150,9 +200,10 @@
                          l)
                        env)]
            (when prelude-js (.eval ctx (Source/create "js" ^String prelude-js)))
-           (.eval ctx (Source/create "js" ^String source))
-           (vreset! env* env)
-           (let [value (when return
+           (let [completion (.eval ctx (Source/create "js" ^String source))
+                 _ (vreset! env* env)
+                 value (when return
+                         (.putMember globals "__completion" completion)
                          (json/parse-string
                           (.asString (.eval ctx (Source/create "js" (str "JSON.stringify(" return ")")))) true))
                  r (result)

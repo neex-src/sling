@@ -8,11 +8,11 @@
   (:require [cheshire.core :as json]
             [clojure.string :as str])
   (:import (java.math BigInteger)
-           (java.security AlgorithmParameters KeyFactory KeyPairGenerator MessageDigest Signature)
+           (java.security AlgorithmParameters KeyFactory KeyPairGenerator MessageDigest SecureRandom Signature)
            (java.security.spec ECGenParameterSpec ECParameterSpec ECPoint ECPublicKeySpec MGF1ParameterSpec PSSParameterSpec
                                RSAPrivateKeySpec)
-           (javax.crypto Mac)
-           (javax.crypto.spec SecretKeySpec)
+           (javax.crypto Cipher Mac)
+           (javax.crypto.spec GCMParameterSpec IvParameterSpec OAEPParameterSpec PSource$PSpecified SecretKeySpec)
            (java.security.interfaces RSAPublicKey)
            (java.security.spec RSAPublicKeySpec)
            (java.util Base64 UUID)))
@@ -132,15 +132,95 @@
   count, never the token alone."
   [token {:keys [secret jwk]}]
   (boolean
-   (when-let [{:keys [header input sig]} (decode token)]
-     (let [alg (:alg header)]
+   (let [[head body sig :as parts] (str/split (str token) #"\.")]
+     (when (= 3 (count parts))
        (try
-         (cond
-           secret (and (#{"HS256" "HS384" "HS512"} alg) (MessageDigest/isEqual (hmac alg secret input) (unb64url sig)))
-           jwk (and (#{"RS256" "RS384" "RS512" "PS256"} alg) (sig-ok? alg jwk input (unb64url sig))))
+         ;; only the header: what is signed may be a JWE, not JSON claims
+         (let [alg (:alg (json/parse-string (String. (unb64url head) "UTF-8") true))
+               input (str head "." body)]
+           (cond
+             secret (and (#{"HS256" "HS384" "HS512"} alg) (MessageDigest/isEqual (hmac alg secret input) (unb64url sig)))
+             jwk (and (#{"RS256" "RS384" "RS512" "PS256"} alg) (sig-ok? alg jwk input (unb64url sig)))))
          (catch Exception _ false))))))
 
 (defn now [] (quot (System/currentTimeMillis) 1000))
+
+;; ---- encrypted tokens (RFC 7516, 7518) -----------------------------------------------------
+
+(def ^:private rng (SecureRandom.))
+(defn- random-bytes [n] (let [b (byte-array n)] (.nextBytes rng b) b))
+
+(def ^:private cek-size {"A128GCM" 16 "A192GCM" 24 "A256GCM" 32 "A128CBC-HS256" 32 "A192CBC-HS384" 48 "A256CBC-HS512" 64})
+
+(defn- oaep ^Cipher [alg mode k]
+  (case alg
+    "RSA-OAEP" (doto (Cipher/getInstance "RSA/ECB/OAEPWithSHA-1AndMGF1Padding") (.init (int mode) ^java.security.Key k))
+    "RSA-OAEP-256" (doto (Cipher/getInstance "RSA/ECB/OAEPPadding")
+                     (.init (int mode) ^java.security.Key k
+                            (OAEPParameterSpec. "SHA-256" "MGF1" MGF1ParameterSpec/SHA256 PSource$PSpecified/DEFAULT)))))
+
+(defn- private-key [{:keys [n d]}]
+  (.generatePrivate (KeyFactory/getInstance "RSA")
+                    (RSAPrivateKeySpec. (BigInteger. 1 (unb64url n)) (BigInteger. 1 (unb64url d)))))
+
+(defn- cbc-tag
+  "The authentication tag of the AES-CBC + HMAC methods: the first half of the key signs."
+  ^bytes [^bytes cek ^bytes aad ^bytes iv ^bytes sealed]
+  (let [half (quot (count cek) 2)
+        alg (str "HmacSHA" (* 16 half))
+        mac (doto (Mac/getInstance alg) (.init (SecretKeySpec. cek 0 half alg)))]
+    (doseq [^bytes part [aad iv sealed (.array (.putLong (java.nio.ByteBuffer/allocate 8) (* 8 (count aad))))]]
+      (.update mac part))
+    (java.util.Arrays/copyOf (.doFinal mac) half)))
+
+(defn- content-cipher
+  "Seal or open the content. Returns [bytes tag] when sealing, the plain bytes when opening (nil for
+  a wrong tag)."
+  [enc mode ^bytes cek ^bytes iv ^bytes aad ^bytes data ^bytes tag]
+  (if (str/ends-with? enc "GCM")
+    (let [c (doto (Cipher/getInstance "AES/GCM/NoPadding")
+              (.init (int mode) (SecretKeySpec. cek "AES") (GCMParameterSpec. 128 iv))
+              (.updateAAD aad))]
+      (if (= mode Cipher/ENCRYPT_MODE)
+        (let [out (.doFinal c data) n (- (count out) 16)]
+          [(java.util.Arrays/copyOfRange out 0 n) (java.util.Arrays/copyOfRange out n (count out))])
+        (.doFinal c (byte-array (concat data tag)))))
+    (let [half (quot (count cek) 2)
+          c (doto (Cipher/getInstance "AES/CBC/PKCS5Padding")
+              (.init (int mode) (SecretKeySpec. cek half half "AES") (IvParameterSpec. iv)))]
+      (if (= mode Cipher/ENCRYPT_MODE)
+        (let [sealed (.doFinal c data)] [sealed (cbc-tag cek aad iv sealed)])
+        (when (MessageDigest/isEqual tag (cbc-tag cek aad iv data)) (.doFinal c data))))))
+
+(defn jwe
+  "Compact JWE of the string `plain` for `key`: {:jwk rsa} with alg RSA-OAEP(-256), or {:secret bytes}
+  with alg dir."
+  [{:keys [alg enc] :as header} ^String plain {:keys [secret jwk]}]
+  (when-not (cek-size enc) (throw (ex-info (str "cannot encrypt with enc " enc) {})))
+  (let [cek (if (= "dir" alg) (byte-array (map unchecked-byte secret)) (random-bytes (cek-size enc)))
+        wrapped (cond
+                  (= "dir" alg) (byte-array 0)
+                  (#{"RSA-OAEP" "RSA-OAEP-256"} alg) (.doFinal (oaep alg Cipher/ENCRYPT_MODE (jwk->public jwk)) cek)
+                  :else (throw (ex-info (str "cannot encrypt with alg " alg) {})))
+        protected (b64url (.getBytes (json/generate-string header) "UTF-8"))
+        iv (random-bytes (if (str/ends-with? enc "GCM") 12 16))
+        [sealed tag] (content-cipher enc Cipher/ENCRYPT_MODE cek iv (.getBytes protected "US-ASCII") (.getBytes plain "UTF-8") nil)]
+    (str/join "." [protected (b64url wrapped) (b64url iv) (b64url sealed) (b64url tag)])))
+
+(defn jwe-open
+  "{:header h :plain s} of a compact JWE this key opens, or nil."
+  [token {:keys [secret jwk]}]
+  (let [[protected wrapped iv sealed tag :as parts] (str/split (str token) #"\." -1)]
+    (when (= 5 (count parts))
+      (try
+        (let [{:keys [alg enc] :as header} (json/parse-string (String. (unb64url protected) "UTF-8") true)
+              cek (if (= "dir" alg)
+                    (byte-array (map unchecked-byte secret))
+                    (.doFinal (oaep alg Cipher/DECRYPT_MODE (private-key jwk)) (unb64url wrapped)))]
+          (when-let [^bytes plain (content-cipher enc Cipher/DECRYPT_MODE cek (unb64url iv) (.getBytes ^String protected "US-ASCII")
+                                                  (unb64url sealed) (unb64url tag))]
+            {:header header :plain (String. plain "UTF-8")}))
+        (catch Exception _ nil)))))
 
 (defn verify
   "Check signature (RS*/PS256/ES* against `jwk-set`, picked by kid when the token names one) and exp/nbf.

@@ -1,0 +1,10 @@
+{
+  "_id": "a0000000-0000-4000-8000-000000000102",
+  "context": "OIDC_CLAIMS",
+  "evaluatorVersion": "1.0",
+  "language": "JAVASCRIPT",
+  "name": "oidc-claims",
+  "script": {
+    "file": "scripts-content/OIDC_CLAIMS/oidc-claims.js"
+  }
+}

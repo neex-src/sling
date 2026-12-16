@@ -6,6 +6,7 @@
     realms/<r>/scripts/scripts-config, scripts-content   scripts
     realms/<r>/realm-config/agents                       OAuth2 clients, trusted JWT issuers
     realms/<r>/realm-config/authentication.json          the realm's default journey
+    realms/<r>/services/oauth-oidc.json                  which OAuth2 token and claim scripts run
     managed-objects, endpoints, sync/mappings, email-templates   with their script and text files
     esvs/variables, esvs/secrets                         ESVs
     sync/connectors, sync/rcs, access-config, audit, email-provider, kba, locales,
@@ -146,6 +147,8 @@
                          [(:_id m) {:meta (dissoc m :script) :source (if (some-> src .isFile) (slurp src) "")}]))
      :clients (agents dir "OAuth2Client" ctx)
      :trusted-issuers (agents dir "TrustedJwtIssuer" ctx)
+     :oauth2 (let [f (io/file dir "services" "oauth-oidc.json")]
+               (when (.isFile f) (resolve-esvs ctx (read-json f))))
      :default-journey (when (.isFile auth)
                         (let [j (get-in (read-json auth) [:core :orgConfig])] (when (trees j) j)))}))
 
@@ -159,10 +162,16 @@
   (into #{"realms" "managed-objects" "endpoints" "sync" "email-templates" "esvs"}
         (remove #(str/includes? % "/") config-folders)))
 
+(defn- other-services
+  "Whether the realm has service configs besides the OAuth2 provider, the only one read."
+  [realm-dir]
+  (some #(not= "oauth-oidc.json" (.getName ^File %)) (json-files (io/file realm-dir "services"))))
+
 (defn- skipped [root realm-dir]
   (vec (concat (for [d (subdirs root) :let [n (.getName ^File d)] :when (not (read-folders n))] n)
                (for [d (subdirs realm-dir) :let [n (.getName ^File d)]
-                     :when (not (#{"journeys" "scripts" "realm-config" "password-policy"} n))]
+                     :when (not (#{"journeys" "scripts" "realm-config" "password-policy"} n))
+                     :when (or (not= n "services") (other-services realm-dir))]
                  (str "realms/*/" n)))))
 
 (defn load-tenant

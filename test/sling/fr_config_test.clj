@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [sling.engine :as engine]
             [sling.idm :as idm]
+            [sling.jwt :as jwt]
             [sling.server :as server]
             [sling.web :as web])
   (:import (java.net URI)
@@ -195,3 +196,31 @@
                                 :headers {"Content-Type" "application/json"}
                                 :body {:tokenId (get-in again [:body :tokenId])})
                          [:body :username])))))
+
+(deftest the-realms-token-and-claim-scripts-run
+  (testing "a client's own token carries the script's fields"
+    (let [t (:body (token "alpha" "orders-service" "orders-secret"))
+          claims (:claims (jwt/decode (:access_token t)))]
+      (is (= "orders-service/client_credentials" (:client claims)))
+      (is (nil? (:mail claims)) "a client has no mail")
+      (is (= "idm" (:note t)))
+      (let [seen (:body (call "POST" "/am/oauth2/realms/root/realms/alpha/introspect"
+                              :headers (basic "orders-service" "orders-secret") :form {:token (:access_token t)}))]
+        (is (= "orders-service/client_credentials" (:client seen)))
+        (is (true? (:active seen))))))
+  (testing "a user's token, id_token and userinfo"
+    (let [path "/am/oauth2/realms/root/realms/alpha/access_token"
+          form {:grant_type "password" :username "ana" :password "ana-pw" :scope "openid"}
+          t (:body (call "POST" path :headers (basic "orders-service" "orders-secret") :form form))]
+      (is (= "ana@example.test" (:mail (:claims (jwt/decode (:access_token t))))))
+      (is (= "ana@example.test" (:contact (:claims (jwt/decode (:id_token t))))))
+      (is (= "ana@example.test"
+             (:contact (:body (call "GET" "/am/oauth2/realms/root/realms/alpha/userinfo"
+                                    :headers {"Authorization" (str "Bearer " (:access_token t))})))))))
+  (testing "the script's exception is the request's error"
+    (let [r (call "POST" "/am/oauth2/realms/root/realms/alpha/access_token"
+                  :headers (basic "orders-service" "orders-secret")
+                  :form {:grant_type "password" :username "ana" :password "ana-pw" :scope "openid" :fail "yes"})]
+      (is (= 400 (:status r)))
+      (is (= "invalid_request" (get-in r [:body :error])))
+      (is (= "asked to fail" (get-in r [:body :error_description]))))))
