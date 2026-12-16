@@ -30,9 +30,12 @@ The folder is the one that holds `realms/`. It is only read, never written.
 
        bb coverage <env folder>
 
-   `RUNS` means nothing is missing that this check can see, not that the journey works. The end of
-   the output lists the values it did not find. `${NAME}` comes from the folder's `.env` or from
-   the environment.
+   Each journey and IDM script line starts with `RUNS` or `FAIL`, and failing journeys are
+   repeated under the journey count. `RUNS` means nothing is missing that this check can see, not
+   that the journey works. The end of the output counts what the failing IDM scripts need and lists
+   the values it did not find. `${NAME}` and `${BASE64:NAME}` in the ESV and OAuth2 client files are
+   filled from the folder's `.env` or from the environment, as `fr-config-push` does it: give it the
+   values your push gets.
 
 2. Write `users.edn`. A config folder holds no users:
 
@@ -42,6 +45,7 @@ The folder is the one that holds `realms/`. It is only read, never written.
     :passthrough ["https://dev.example.test/"]                              ; outside calls that may really be made
     :http [{:match "https://risk.example.test/*"                            ; canned answers for the others
             :response {:status 200 :body {:score 12}}}]
+    :clients {"my-spa" {:clientType "Public" :redirectUris ["http://localhost:4200"]}} ; a local callback
     :login-origin "http://localhost:4200"}                                  ; your own login UI, run locally
    ```
 
@@ -59,6 +63,9 @@ The folder is the one that holds `realms/`. It is only read, never written.
 If the app's dev server sends `/am` to a mock server, point those proxy entries at
 `http://127.0.0.1:8080` and leave the other entries on the mock. Start sling with the app's own
 address as `--public-url`, for example `http://localhost:4200`.
+
+If the app reads the tenant's address from a config file of its own, put `http://localhost:8080`
+there and use that as `--public-url`.
 
 ## Start
 
